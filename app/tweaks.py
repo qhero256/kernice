@@ -114,7 +114,12 @@ def has_zram():
     return bool(re.search(r"^/dev/zram", read("/proc/swaps"), re.M))
 
 
-@tweak("zram", "linux")
+def can_zram():
+    """Some kernels, like those of rented machines, come without it."""
+    return has_zram() or os.path.isdir("/sys/class/zram-control") or ok(["modinfo", "zram"], 10)
+
+
+@tweak("zram", "linux", when=can_zram)
 def zram():
     if has_zram():
         return
@@ -131,7 +136,7 @@ def zram():
         raise Refused("err.nozram")
 
 
-@tweak("vm", "linux", when=lambda: has_zram() or os.path.isdir("/sys/class/zram-control") or bool(glob.glob("/lib/modules/*/kernel/drivers/block/zram*")))
+@tweak("vm", "linux", when=can_zram)
 def vm():
     """With zram, putting aside is cheaper than reading from the disk again: the kernel's own guide says to go over 100."""
     if not has_zram():
@@ -353,11 +358,12 @@ def sharing():
     win.set_reg("sharing", r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", "DODownloadMode", 0)
 
 
-@tweak("widgets", "windows", level=2)
+# Windows 11 guards this one with a driver (UCPD): what is made there can neither be written nor taken out again, so it is not even tried.
+@tweak("widgets", "windows", level=2, when=lambda: win.get(r"HKLM\SYSTEM\CurrentControlSet\Services\UCPD", "Start", 4) == 4)
 def widgets():
     if sys.getwindowsversion().build >= 22000:
         win.set_reg("widgets", r"HKLM\SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 0)
-    else:       # the one of Windows 10; Windows 11 guards it and does not let anybody write it
+    else:
         win.set_reg("widgets", r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds", "EnableFeeds", 0)
 
 

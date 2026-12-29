@@ -43,7 +43,8 @@ def lines(cmd, name, out, cut=r"\s*[=:]\s*"):
     """What an order says, line by line: «name = value»."""
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
         for row in sh(cmd, 120)[1].splitlines():
-            key, _, value = re.sub(cut, "\0", row.strip(), count=1).partition("\0")
+            row = re.sub(r"counter packets \d+ bytes \d+", "counter", row.strip())
+            key, _, value = re.sub(cut, "\0", row, count=1).partition("\0")
             if key:
                 out[f"{name}|{key}"] = value
 
@@ -191,12 +192,18 @@ ALONE = [re.compile(x) for x in (
     r"^sysctl\|(fs\.(dentry|inode|file-nr|quota)|kernel\.(random|ns_last_pid|pty\.nr|perf_|tainted)|kern\.(proc|num|timer|monotonic|tty|memorystatus|bootsig|sleep|wake|.*count|.*time|ipc)|vm\.(stats|swapusage|page|.*_count|loadavg|compressor)|net\.(netfilter|inet|link|necp|soflow|mptcp|qos|cfil|.*stat)|debug|machdep|dev\.|hw\.)",
     r"^sys\|.*(/pages_|/usage|/stat|/nr_|/swapin|hwpoison|/ksm/(full|general)|khugepaged/(full|pages)|/damon)",
     r"^file\|.*(/\.cache/|ld\.so\.cache|/etc/(resolv|mtab|adjtime|cups)|\.log$|/etc/ssl/|/etc/(group|passwd|shadow|gshadow|subuid|subgid)-?$)",
-    r"^(active|job)\|", r"^dir\|.*/\.cache", r"\\(Explorer\\(UserAssist|RecentDocs|SessionInfo|FeatureUsage|StartupApproved\\None)|W32Time|Dhcp|Tcpip\\Parameters\\Interfaces|Lsa\\|Session Manager\\PendingFile|Prefetcher|Winlogon\\(GPExt|Notif)|WindowsUpdate\\(Auto|Orch)|DeliveryOptimization\\(State|Usage)|BITS|hivelist|Watchdog|ShellCompat|Group Policy|IrisService|ContentDeliveryManager\\(Cre|Hea|Ren)|UsoSvc|RADAR|Multimedia\\Audio|AppReadiness|SPP|SoftwareProtection|Usage|Telemetry|DiagTrack|Superfetch|Cryptography|SystemCertificates|DirectInput|Windows Error Reporting|RunMRU|DeviceAccess|Security and Maintenance|Action Center|BitBucket\\Volume|Census|AppCompatFlags|InstalledWin32AppsRevision)|\\(MuiCache|RestartManager|IconLayouts|UIOrderList|AppsConstraintIndex)|Winlogon\|ParseAutoexec",
+    r"^(active|job)\|", r"^dir\|.*/\.cache", r"/\.config/dconf",      # that file is a box: what it holds is compared one by one in «gsettings»
+    r"\\(Explorer\\(UserAssist|RecentDocs|SessionInfo|FeatureUsage|StartupApproved\\None)|W32Time|Dhcp|Tcpip\\Parameters\\Interfaces|Lsa\\|Session Manager\\PendingFile|Prefetcher|Winlogon\\(GPExt|Notif)|WindowsUpdate\\(Auto|Orch)|DeliveryOptimization\\(State|Usage)|BITS|hivelist|Watchdog|ShellCompat|Group Policy|IrisService|ContentDeliveryManager\\(Cre|Hea|Ren)|UsoSvc|RADAR|Multimedia\\Audio|AppReadiness|SPP|SoftwareProtection|Usage|Telemetry|DiagTrack|Superfetch|Cryptography|SystemCertificates|DirectInput|Windows Error Reporting|RunMRU|DeviceAccess|Security and Maintenance|Action Center|BitBucket\\Volume|Census|AppCompatFlags|InstalledWin32AppsRevision)|\\(MuiCache|RestartManager|IconLayouts|UIOrderList|AppsConstraintIndex)|Winlogon\|ParseAutoexec",
     r"^task\|", r"^defender\|(Computer|Quick)", r"^unit\|swapfile\.swap", r"^nft\|(#|table ip6? filter|chain (INPUT|FORWARD|OUTPUT) |type filter hook \w+ priority filter; policy accept)", r"^sysctl\|net\.ipv4\.tcp_(available|allowed)_congestion_control",
-    r"^(appx|rule)\|.*StartExperiencesApp", r"\\Services\\IsolationSession\|Start$", r"SystemRestore\|(LastIndex|SRInitDone)$", r"VSS\\Diag\\SystemRestore")]
+    r"^(appx|rule)\|.*StartExperiencesApp", r"\\Services\\(IsolationSession|DoSvc)\|Start$", r"SystemRestore\|(LastIndex|SRInitDone)$", r"VSS\\Diag\\SystemRestore")]
 
 
-OWN = re.compile(r"(?i)[/\\]kernice[/\\](state([/\\]|$)|undo\.|known\.json|.*\.lock$|power\.run$|tray|$)|[/\\]kernice$|/var/lib/kernice")      # its own notes: they go when it is removed
+OWN = re.compile(r"(?i)[/\\]kernice[/\\](state([/\\]|$)|undo\.|known\.json|.*\.lock$|power\.run$|tray|$)|[/\\]kernice$|/var/lib/kernice|RunNotification\|(StartupTNoti)?Kernice")      # its own notes: they go when it is removed
+
+
+def own(k, pic):
+    """Its own notes, and the folders that are only there because of them."""
+    return OWN.search(k) or k.startswith("dir|") and any(OWN.search(x) and x.startswith((k + "/", k + "\\")) for x in pic)
 
 
 def noise(k):
@@ -264,8 +271,7 @@ def everything():
     out = do("optimize", {"boost": [t["id"] for t in tweaks], "clean": plan["clean"], "startup": [s["id"] for s in plan["startup"]], "auto": auto, "deep": True})
     print("DONE", json.dumps(out)[:3000], flush=True)
     for f in (out or {}).get("failed", []):
-        if f.get("key") != "err.guarded":        # what Windows 11 keeps for itself is not touched
-            BAD.append(f"optimize: {f}")
+        BAD.append(f"optimize: {f}")
     for to in ("read", "save", "max"):
         do("mode", {"to": to}, may=("does not let",))
     look = do("guard_look") or {}
@@ -331,7 +337,7 @@ def main(folder):
     for f in (got or {}).get("failed", []):
         BAD.append(f"restore: {f}")
     back = picture()
-    left = report("what did not come back", {k for k in changed if back.get(k) != ready.get(k) and not OWN.search(k)}, ready, after, back)
+    left = report("what did not come back", {k for k in changed if back.get(k) != ready.get(k) and not own(k, back)}, ready, after, back)
     if left:
         BAD.append(f"{len(left)} settings did not come back")
     if WIN:

@@ -611,7 +611,7 @@ def _start_unix(cmd):
     if MAC:
         said = text.replace("\\", "\\\\").replace('"', '\\"')
         cmd = ["osascript", "-e", f'do shell script "{said}" with prompt "Kernice" with administrator privileges']
-        if sys.stdin and sys.stdin.isatty() and not os.environ.get("KERNICE_WINDOW"):
+        if sys.stdin and sys.stdin.isatty() and not os.environ.get("KERNICE_WINDOW") or run(["sudo", "-n", "true"], 5)[0] == 0:      # or it needs no password
             cmd = ["sudo", "--", *shlex.split(text)]
     elif (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and tool("pkexec"):
         cmd = ["pkexec", *cmd]

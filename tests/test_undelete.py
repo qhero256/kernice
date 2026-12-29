@@ -5,6 +5,7 @@
 import io
 import os
 import random
+import re
 import shutil
 import stat
 import struct
@@ -671,6 +672,10 @@ class Real(unittest.TestCase):
         for n in THINGS:
             (box / n).unlink()
 
+    def named(self, want, got):
+        """FAT writes over the first letter of a short name when it deletes it, and nobody knows it any more: «_oice.wav»."""
+        self.assertEqual([n for n in want if n not in got and re.sub(r"(^|/)[^/]([^/]*)$", r"\1_\2", n) not in got], [], sorted(got))
+
     def order(self, *cmd):
         r = subprocess.run([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
         if r.returncode:
@@ -692,7 +697,7 @@ class Real(unittest.TestCase):
                 with open(image, "wb") as f:
                     f.truncate(48 * MB)
                 self.order(*make.split(), image)
-                self.order("sudo", "mount", "-o", "loop" + (f",uid={os.getuid()}" if "vfat" in make else ""), image, at)
+                self.order("sudo", "mount", "-o", "loop" + (f",uid={os.getuid()},utf8" if "vfat" in make else ""), image, at)
                 try:
                     if "ext" in make:
                         self.order("sudo", "chmod", "777", at)
@@ -718,11 +723,11 @@ class Real(unittest.TestCase):
                     d, p = disks.part("Q")
                     got = U.look_action(QUIET, {"part": "Q"})
                     names = {r["name"]: r["id"] for r in got["rows"] if r["path"] == "Trip"}
-                    self.assertLessEqual(set(THINGS), set(names), (got["rows"], got["note"], d, p))
+                    self.named(THINGS, names)
                     to = TMP / f"to-{kind}"
                     to.mkdir()
                     self.assertEqual(U.save_action(QUIET, {"scan": got["scan"], "ids": list(names.values()), "to": str(to)})["n"], len(names))
-                    self.assertEqual([n for n, x in THINGS.items() if (to / n).read_bytes() != x], [])
+                    self.assertEqual([n for n, x in THINGS.items() if (to / (n if n in names else "_" + n[1:])).read_bytes() != x], [])
                     with self.assertRaises(core.Refused) as e:
                         U.save_action(QUIET, {"scan": got["scan"], "ids": [0], "to": "Q:\\"})
                     self.assertEqual(e.exception.key, "err.samedisk")
@@ -748,7 +753,7 @@ class Real(unittest.TestCase):
                     disk = U.Disk(name.replace("/dev/", "/dev/r"), int(disks._plist(["diskutil", "info", "-plist", name])["Size"]))
                     try:
                         files = U.search(disk, lambda n: True, False, QUIET)[0]
-                        self.assertLessEqual({"Trip/" + n for n in THINGS if n.isascii()}, {f["path"] + "/" + f["name"] for f in files})
+                        self.named({"Trip/" + n for n in THINGS if n.isascii()}, {f["path"] + "/" + f["name"] for f in files})
                     finally:
                         disk.close()
                 finally:

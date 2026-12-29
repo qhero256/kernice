@@ -2174,6 +2174,9 @@ def trash(p, want):
 
     def put(real, s, name, folder, when):
         if s.st_size and want(name):
+            if WIN:
+                with contextlib.suppress(OSError):
+                    s = os.stat(real, follow_symlinks=False)         # the list of a folder there does not say which file it is
             out.append({"name": name, "path": folder.strip("/"), "size": s.st_size, "when": when or int(s.st_mtime), "whole": "yes", "from": "trash", "real": real, "key": [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]})
 
     with _as_user():

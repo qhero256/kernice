@@ -61,7 +61,8 @@ def _shown():
     if WIN:
         win.drop_tree(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Start\TileProperties\W~Qhero.Kernice")
         win.drop(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search\JumplistData", "Qhero.Kernice")
-        win.drop(r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunNotification", "StartupTNotiKernice")
+        for n in ("StartupTNotiKernice", "Kernice"):
+            win.drop(r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunNotification", n)
 
 
 def _clock():

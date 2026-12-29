@@ -143,5 +143,6 @@ begin
     Sleep(2000);    { Windows writes these a moment after the shortcut goes }
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Search\JumplistData', 'Qhero.Kernice');
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\RunNotification', 'StartupTNotiKernice');
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\RunNotification', 'Kernice');
   end;
 end;

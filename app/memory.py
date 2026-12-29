@@ -21,7 +21,6 @@ if WIN:
     import win
 
 MB = 1 << 20
-CG = Path("/sys/fs/cgroup")
 
 # Never put to sleep: the desktop, the sound, what talks to the hardware, what protects the PC, who keeps keys or mounts disks, the
 # shops that start games and Kernice itself.
@@ -205,9 +204,10 @@ def _cold(pid):
     return out
 
 
-def page_out(pid, areas):
-    """Linux 5.10+: asks the kernel to put aside these parts of one process (process_madvise, MADV_PAGEOUT)."""
+def page_out(pid, areas, enough=lambda: False):
+    """Linux 5.10+: asks the kernel to put aside these parts of one process (process_madvise, MADV_PAGEOUT), several at once."""
     import ctypes
+    from concurrent.futures import ThreadPoolExecutor
     libc = ctypes.CDLL(None, use_errno=True)
 
     class Vec(ctypes.Structure):
@@ -215,21 +215,21 @@ def page_out(pid, areas):
     fd = libc.syscall(434, pid, 0)
     if fd < 0:
         return
+
+    def out(at, end):
+        if not enough():
+            libc.syscall(440, fd, ctypes.byref(Vec(at, end - at)), ctypes.c_size_t(1), 21, 0)
     try:
-        for i in range(0, len(areas), 512):
-            part = [Vec(a, b - a) for a, b in areas[i:i + 512]]
-            libc.syscall(440, fd, (Vec * len(part))(*part), ctypes.c_size_t(len(part)), 21, 0)
+        with ThreadPoolExecutor(min(4, max(1, (os.cpu_count() or 1) // 2))) as pool:
+            for a, b in areas:
+                for at in range(a, b, 16 * MB):
+                    pool.submit(out, at, min(b, at + 16 * MB))
     finally:
         os.close(fd)
 
 
 # ------------------------------------------------------------------------------------------------------------------------- squeeze
 MACHINES = re.compile(r"qemu|kvm|virtualbox|vbox|vmware|crosvm|firecracker|cloud-hyp", re.I)      # what goes on inside them cannot be seen from here
-
-
-def _anon(group):
-    m = re.search(r"^anon (\d+)", read(group / "memory.stat"), re.M)
-    return int(m[1]) if m else 0
 
 
 def _room():
@@ -243,56 +243,31 @@ def _pressure():
     return float(m[1]) if m else 0.0
 
 
-def _by_group(ctx, depth, enough):
-    """The kernel chooses, the coldest first. False if this kernel cannot be told to leave the files in peace (before 6.16)."""
-    groups = [g for g in (CG / "user.slice", CG / "system.slice") if (g / "memory.reclaim").exists()]
-    want = {g: _anon(g) * depth for g in groups}
-    total, asked, step = sum(want.values()) or 1, 0, max(4 * MB, min(64 * MB, usage()["total"] // 64))
-    for g in groups:
-        left, dry = want[g], 0
-        while left > 0 and dry < 3 and not enough():
-            n = int(min(step, left))
-            try:
-                (g / "memory.reclaim").write_text(f"{n} swappiness=max")
-            except OSError as e:
-                if e.errno == 22:
-                    return False
-                dry += 1        # it could not take out all of it
-            left -= n
-            asked += n
-            ctx.bar(min(1, asked / total))
-    return bool(groups)
-
-
-def _by_program(ctx, depth, enough):
-    """Program by program, the biggest first: what nobody has touched in four seconds."""
-    todo = sorted((p for p in processes() if p["mem"] > 8 * MB and p["pid"] != os.getpid() and not MACHINES.search(p["name"] + p["path"])), key=lambda p: -p["mem"])
-    for p in todo:
-        with contextlib.suppress(OSError):
-            Path(f"/proc/{p['pid']}/clear_refs").write_text("1")
-    ctx.stop.wait(4)
-    left = sum(p["mem"] for p in todo) * depth
-    for i, p in enumerate(todo):
-        if left <= 0 or enough():
-            return
-        if areas := _cold(p["pid"]):
-            before = _room()
-            page_out(p["pid"], areas)
-            left -= max(0, before - _room())
-        ctx.bar((i + 1) / len(todo))
-
-
 def squeeze_linux(ctx, depth=0.6):
-    """Puts aside up to `depth` of what the programs hold. It stops when there is no more, when zram is nearly full or when something
-    starts to wait."""
+    """Program by program, the biggest first, puts aside what nobody has touched in four seconds, up to `depth` of what they hold.
+    What is in use stays, and so do the files at hand. It stops when the compressed memory is nearly full or something starts to wait."""
     if _room() < 32 * MB:
         raise Refused("err.noswap")
     limit = time.time() + 60
 
     def enough():
         return ctx.stop.is_set() or time.time() > limit or _room() < 16 * MB or _pressure() > 25
-    if not _by_group(ctx, depth, enough):
-        _by_program(ctx, depth, enough)
+    todo = sorted((p for p in processes() if p["mem"] > 8 * MB and p["pid"] != os.getpid() and not MACHINES.search(p["name"] + p["path"])), key=lambda p: -p["mem"])
+    for p in todo:
+        with contextlib.suppress(OSError):
+            Path(f"/proc/{p['pid']}/clear_refs").write_text("1")
+    ctx.stop.wait(4)
+    whole = sum(p["mem"] for p in todo)
+    left, seen = whole * depth, 0
+    for p in todo:
+        if left <= 0 or enough():
+            return
+        if areas := _cold(p["pid"]):
+            before = _room()
+            page_out(p["pid"], areas, enough)
+            left -= max(0, before - _room())
+        seen += p["mem"]
+        ctx.bar(seen / whole)
 
 
 def squeeze_windows(ctx):
