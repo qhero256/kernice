@@ -1,0 +1,282 @@
+# Copyright © 2026 Qhero (https://qhero.net) · No warranty · Additional terms (GPL section 7): LEGAL.md
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The parts of Windows that have no command of their own: memory, processes, registry and services."""
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import os
+import winreg
+from ctypes import wintypes as w
+
+from core import journal, ps, run, undoes
+
+k32, ntdll, psapi, adv = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("ntdll"), ctypes.WinDLL("psapi"), ctypes.WinDLL("advapi32", use_last_error=True)
+k32.OpenProcess.restype, k32.OpenProcess.argtypes = w.HANDLE, [w.DWORD, w.BOOL, w.DWORD]
+k32.CloseHandle.argtypes = [w.HANDLE]
+k32.CreateToolhelp32Snapshot.restype = w.HANDLE
+k32.GetCurrentProcess.restype = w.HANDLE
+k32.SetProcessInformation.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+k32.SetPriorityClass.argtypes = [w.HANDLE, w.DWORD]
+k32.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+k32.ProcessIdToSessionId.argtypes = [w.DWORD, ctypes.POINTER(w.DWORD)]
+for f in ("NtSuspendProcess", "NtResumeProcess"):
+    getattr(ntdll, f).argtypes = [w.HANDLE]
+psapi.EmptyWorkingSet.argtypes = [w.HANDLE]
+
+
+class MemStatus(ctypes.Structure):
+    _fields_ = [("len", w.DWORD), ("load", w.DWORD)] + [(n, ctypes.c_ulonglong) for n in ("total", "avail", "ptotal", "pavail", "vtotal", "vavail", "ext")]
+
+
+class Entry(ctypes.Structure):
+    _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", ctypes.c_size_t), ("module", w.DWORD), ("threads", w.DWORD),
+                ("ppid", w.DWORD), ("base", w.LONG), ("flags", w.DWORD), ("exe", ctypes.c_wchar * 260)]
+
+
+class Counters(ctypes.Structure):
+    _fields_ = [("cb", w.DWORD), ("faults", w.DWORD)] + [(n, ctypes.c_size_t) for n in ("peak", "ws", "qpp", "qp", "qpn", "qn", "page", "peakpage", "private")]
+
+
+k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+psapi.GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.POINTER(Counters), w.DWORD]
+
+
+def mem():
+    s = MemStatus(len=ctypes.sizeof(MemStatus))
+    k32.GlobalMemoryStatusEx(ctypes.byref(s))
+    return s.total, s.avail
+
+
+@contextlib.contextmanager
+def opened(pid, rights):
+    h = k32.OpenProcess(rights, False, pid)
+    try:
+        yield h
+    finally:
+        if h:
+            k32.CloseHandle(h)
+
+
+def processes():
+    """(pid, parent, exe name, full path, private bytes, session)"""
+    snap = k32.CreateToolhelp32Snapshot(2, 0)
+    e, out = Entry(size=ctypes.sizeof(Entry)), []
+    more = k32.Process32FirstW(snap, ctypes.byref(e))
+    while more:
+        path, used, session = "", 0, w.DWORD()
+        with opened(e.pid, 0x1000) as h:   # PROCESS_QUERY_LIMITED_INFORMATION
+            if h:
+                buf, n = ctypes.create_unicode_buffer(1024), w.DWORD(1024)
+                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                    path = buf.value
+                c = Counters(cb=ctypes.sizeof(Counters))
+                if psapi.GetProcessMemoryInfo(h, ctypes.byref(c), c.cb):
+                    used = min(c.ws, c.private)
+        k32.ProcessIdToSessionId(e.pid, ctypes.byref(session))
+        out.append((e.pid, e.ppid, e.exe, path, used, session.value))
+        more = k32.Process32NextW(snap, ctypes.byref(e))
+    k32.CloseHandle(snap)
+    return out
+
+
+def session():
+    s = w.DWORD()
+    k32.ProcessIdToSessionId(os.getpid(), ctypes.byref(s))
+    return s.value
+
+
+def suspend(pid, sleep=True):
+    with opened(pid, 0x0800) as h:
+        return bool(h) and (ntdll.NtSuspendProcess if sleep else ntdll.NtResumeProcess)(h) == 0
+
+
+def trim(pid):
+    with opened(pid, 0x1000 | 0x0100) as h:   # …| PROCESS_SET_QUOTA
+        return bool(h) and bool(psapi.EmptyWorkingSet(h))
+
+
+def efficient(pid, on=True):
+    """EcoQoS and low memory priority: what is behind leaves the good cores and the RAM to what is in front."""
+    with opened(pid, 0x0200) as h:
+        if not h:
+            return False
+        power, low = (ctypes.c_ulong * 3)(1, 1 if on else 0, 1 if on else 0), ctypes.c_ulong(2 if on else 5)
+        k32.SetProcessInformation(h, 0, ctypes.byref(low), 4)
+        return bool(k32.SetProcessInformation(h, 4, ctypes.byref(power), 12))
+
+
+def priority(pid, cls):
+    with opened(pid, 0x0200) as h:
+        return bool(h) and bool(k32.SetPriorityClass(h, cls))
+
+
+def privilege(name):
+    class Luid(ctypes.Structure):
+        _fields_ = [("count", w.DWORD), ("low", w.DWORD), ("high", w.LONG), ("attr", w.DWORD)]
+    adv.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+    adv.AdjustTokenPrivileges.argtypes = [w.HANDLE, w.BOOL, ctypes.c_void_p, w.DWORD, ctypes.c_void_p, ctypes.c_void_p]
+    tok, t = w.HANDLE(), Luid(count=1, attr=2)
+    if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x28, ctypes.byref(tok)):
+        return False
+    adv.LookupPrivilegeValueW(None, name, ctypes.byref(t, 4))
+    done = adv.AdjustTokenPrivileges(tok, False, ctypes.byref(t), 0, None, None) and ctypes.get_last_error() == 0
+    k32.CloseHandle(tok)
+    return bool(done)
+
+
+def memory_list(command):
+    """2 empties working sets, 3 writes what changed, 5 drops the least used of the standby list (not the useful part)."""
+    c = ctypes.c_int(command)
+    return ntdll.NtSetSystemInformation(80, ctypes.byref(c), 4) == 0
+
+
+# ------------------------------------------------------------------------------------------------------------------------ registry
+HIVES = {"HKCU": winreg.HKEY_CURRENT_USER, "HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCR": winreg.HKEY_CLASSES_ROOT}
+SZ, DWORD, BINARY = winreg.REG_SZ, winreg.REG_DWORD, winreg.REG_BINARY
+
+
+def split(path):
+    hive, _, sub = path.partition("\\")
+    return HIVES[hive], sub
+
+
+def get(path, name, default=None):
+    hive, sub = split(path)
+    try:
+        with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except OSError:
+        return default
+
+
+def subkeys(path, view=winreg.KEY_WOW64_64KEY):
+    hive, sub = split(path)
+    out = []
+    try:
+        with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | view) as k:
+            for i in range(winreg.QueryInfoKey(k)[0]):
+                with contextlib.suppress(OSError):
+                    out.append(winreg.EnumKey(k, i))
+    except OSError:
+        pass
+    return out
+
+
+def values(path, view=winreg.KEY_WOW64_64KEY):
+    hive, sub = split(path)
+    out = {}
+    try:
+        with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | view) as k:
+            for i in range(winreg.QueryInfoKey(k)[1]):
+                with contextlib.suppress(OSError):
+                    n, v, _ = winreg.EnumValue(k, i)
+                    out[n] = v
+    except OSError:
+        pass
+    return out
+
+
+def put(path, name, value, kind):
+    hive, sub = split(path)
+    with winreg.CreateKeyEx(hive, sub, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
+        winreg.SetValueEx(k, name, 0, kind, value)
+
+
+def drop(path, name):
+    hive, sub = split(path)
+    with contextlib.suppress(FileNotFoundError):
+        with winreg.OpenKey(hive, sub, 0, winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY) as k:
+            winreg.DeleteValue(k, name)
+
+
+def drop_tree(path, view=winreg.KEY_WOW64_64KEY):
+    hive, sub = split(path)
+    for child in subkeys(path, view):
+        drop_tree(f"{path}\\{child}", view)
+    with contextlib.suppress(OSError):
+        winreg.DeleteKeyEx(hive, sub, view)
+
+
+def set_reg(key, path, name, value, kind=DWORD, group="boost"):
+    hive, sub = split(path)
+    old, old_kind = None, kind
+    try:
+        with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            old, old_kind = winreg.QueryValueEx(k, name)
+    except OSError:
+        pass
+    if old == value:
+        return
+    keep = old.hex() if isinstance(old, bytes) else old
+    journal().add(key, "reg", {"at": f"{path}|{name}", "path": path, "name": name, "old": keep, "type": old_kind, "bin": isinstance(old, bytes), "new": value.hex() if isinstance(value, bytes) else value, "kind": kind}, group)
+    put(path, name, value, kind)
+
+
+def del_reg(key, path, name, group="boost"):
+    """Takes a value out, written down first."""
+    hive, sub = split(path)
+    try:
+        with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            old, kind = winreg.QueryValueEx(k, name)
+    except OSError:
+        return
+    journal().add(key, "reg", {"at": f"{path}|{name}", "path": path, "name": name, "old": old.hex() if isinstance(old, bytes) else old, "type": kind, "bin": isinstance(old, bytes), "new": None, "kind": kind}, group)
+    drop(path, name)
+
+
+@undoes("reg")
+def _reg(d):
+    if d["old"] is None:
+        drop(d["path"], d["name"])
+    else:
+        put(d["path"], d["name"], bytes.fromhex(d["old"]) if d.get("bin") else d["old"], d["type"])
+
+
+# ------------------------------------------------------------------------------------------------------------------------ services
+SERVICES = r"HKLM\SYSTEM\CurrentControlSet\Services"
+START = {2: "auto", 3: "demand", 4: "disabled"}
+
+
+def service(name):
+    """How a service starts (2 with Windows, 3 when asked, 4 never), or None if it is not in this PC."""
+    return get(f"{SERVICES}\\{name}", "Start")
+
+
+def running(name):
+    return "RUNNING" in run(["sc", "query", name], 15)[1]
+
+
+def set_service(key, name, start, group="boost"):
+    old = service(name)
+    if old is None or old == start:
+        return
+    delayed = get(f"{SERVICES}\\{name}", "DelayedAutostart", 0)
+    wrote = journal().add(key, "service", {"at": name, "old": "delayed-auto" if old == 2 and delayed else START.get(old, "demand"), "ran": running(name), "new": start}, group)
+    if run(["sc", "config", name, "start=", START[start]], 30)[0]:
+        if wrote:
+            journal().drop(wrote)   # Windows did not let it: nothing changed
+    elif start == 4:
+        run(["sc", "stop", name], 30)
+
+
+@undoes("service")
+def _service(d):
+    code, out = run(["sc", "config", d["at"], "start=", d["old"]], 30)
+    if code:
+        raise OSError(out[-200:])
+    if d.get("ran"):
+        run(["sc", "start", d["at"]], 30)
+
+
+def restore_point():
+    """A restore point of Windows, if its protection is on. Windows makes one a day at most, unless this is said."""
+    key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore"
+    old = get(key, "SystemRestorePointCreationFrequency")
+    with contextlib.suppress(OSError):
+        put(key, "SystemRestorePointCreationFrequency", 0, DWORD)
+    try:
+        return ps("Checkpoint-Computer -Description 'Kernice' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop; 'made'", 180)[1].strip().endswith("made")
+    finally:
+        with contextlib.suppress(OSError):
+            drop(key, "SystemRestorePointCreationFrequency") if old is None else put(key, "SystemRestorePointCreationFrequency", old, DWORD)

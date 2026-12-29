@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<!-- Copyright © 2026 Qhero (https://qhero.net) · No warranty · Additional terms (GPL section 7): LEGAL.md
+     SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kernice</title>
+<link rel="icon" href="kernice.svg">
+<link rel="stylesheet" href="app.css">
+<script defer src="app.js"></script>
+<script defer src="fast.js"></script>
+<script defer src="pc.js"></script>
+<script defer src="fix.js"></script>
+<script defer src="net.js"></script>
+<script defer src="clean.js"></script>
+<script defer src="files.js"></script>
+<script defer src="auto.js"></script>
+</head>
+<body>
+<header id="top">
+  <a class="brand" href="#home"><img src="kernice.svg" alt="" width="30" height="30"><b>Kernice</b></a>
+  <div class="find"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20"/></svg><input id="find" type="search" role="combobox" aria-expanded="false" aria-controls="found" aria-autocomplete="list" autocomplete="off" spellcheck="false"><kbd aria-hidden="true">/</kbd><div id="found" role="listbox" hidden></div></div>
+  <button id="heart" class="soft heart"><span aria-hidden="true">❤️</span> <span></span></button>
+  <button id="report" class="soft"></button>
+  <label class="soft pick"><span aria-hidden="true">🌐</span><select id="lang"></select></label>
+  <button id="theme" class="soft" aria-pressed="false">◐</button>
+</header>
+<nav id="nav"></nav>
+<main id="main" tabindex="-1"></main>
+<div id="dock" role="status" aria-live="polite"></div>
+<div id="toast" role="alert"></div>
+<noscript>Kernice needs JavaScript in its own window.</noscript>
+</body>
+</html>

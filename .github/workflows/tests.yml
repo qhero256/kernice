@@ -1,0 +1,47 @@
+# Copyright © 2026 Qhero (https://qhero.net) · GPL-3.0-or-later
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  code:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: pipx run ruff check app tests
+      - run: for f in ui/*.js; do node --check "$f" || exit 1; done
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.8" }
+          - { os: ubuntu-24.04, python: "3.14" }
+          - { os: windows-2025, python: "3.13" }
+          - { os: windows-2022, python: "3.8" }
+          - { os: macos-26, python: "3.14" }
+          - { os: macos-15-intel, python: "3.13" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run: { shell: bash }
+    env: { PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "${{ matrix.python }}" }
+      - if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends bubblewrap slirp4netns xvfb x11-utils xdotool dbus libglib2.0-bin
+      - run: PYTHON=python sh tests/run.sh

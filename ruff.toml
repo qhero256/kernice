@@ -1,0 +1,7 @@
+line-length = 180
+target-version = "py38"
+
+[lint]
+select = ["E", "F", "W", "B", "S", "UP"]
+# S6xx: running orders is what this program does; every one is a list, never a shell line. UP: 3.8 has to run it.
+ignore = ["E501", "S112", "S101", "S104", "S108", "S110", "S311", "S603", "S607", "UP006", "UP007", "UP035", "UP045", "B008", "B023", "B905", "E731"]
