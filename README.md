@@ -157,7 +157,7 @@ These figures come from real runs on GitHub's test machines. Your PC will give o
 | **Windows Server 2025 with 16 GB:** the same | 2.81 GB | **1.50 GB** |
 | **Ubuntu 24.04 with a 1.5 GB program open:** memory in use | 2.66 GB | **1.99 GB** |
 
-- **Kernice itself takes almost nothing:** 10 to 14 MB while its window is open in Linux, 15 to 23 MB in Windows and 12 to 14 MB in Mac (Intel), plus the
+- **Kernice itself takes almost nothing:** 10 to 14 MB while its window is open in Linux, 15 to 23 MB in Windows and 12 to 17 MB in Mac, plus the
   browser that draws the window. When you close it, nothing stays running, except the little icon next to the clock if you want it (4 MB in
   Linux, 9 MB in Windows, 10 to 14 MB in Mac).
 - **Going back is quick:** between 3 and 8 seconds to return everything.

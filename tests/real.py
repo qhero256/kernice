@@ -202,6 +202,7 @@ ALONE = [re.compile(x) for x in (
     r"\\(Explorer\\(UserAssist|RecentDocs|SessionInfo|FeatureUsage|StartupApproved\\None)|W32Time|Dhcp|Tcpip\\Parameters\\Interfaces|Lsa\\|Session Manager\\PendingFile|Prefetcher|Winlogon\\(GPExt|Notif)|WindowsUpdate\\(Auto|Orch)|DeliveryOptimization\\(State|Usage)|BITS|hivelist|Watchdog|ShellCompat|Group Policy|IrisService|ContentDeliveryManager\\(Cre|Hea|Ren)|UsoSvc|RADAR|Multimedia\\Audio|AppReadiness|SPP|SoftwareProtection|Usage|Telemetry|DiagTrack|Superfetch|Cryptography|SystemCertificates|DirectInput|Windows Error Reporting|RunMRU|DeviceAccess|Security and Maintenance|Action Center|BitBucket\\Volume|Census|AppCompatFlags|InstalledWin32AppsRevision)|\\((Immutable)?MuiCache|MrtCache|RestartManager|IconLayouts|UIOrderList|AppsConstraintIndex)|Winlogon\|ParseAutoexec",
     r"^task\|", r"^defender\|(Computer|Quick)", r"^unit\|swapfile\.swap", r"^nft\|(#|table ip6? filter|chain (INPUT|FORWARD|OUTPUT) |type filter hook \w+ priority filter; policy accept)", r"^sysctl\|net\.ipv4\.tcp_(available|allowed)_congestion_control",
     r"^sysctl\|net\.(ipv[46]\.(conf|neigh)\.enP\w+\.|core\.netdev_rss_key)",      # the second network card that the cloud plugs in and out of its machines whenever it wants
+    r"^pkg\|com\.apple\.pkg\.",      # what macOS installs by itself while this runs: its own antivirus
     r"^(appx|rule)\|.*StartExperiencesApp", r"\\Services\\(IsolationSession|DoSvc)\|Start$", r"SystemRestore\|(LastIndex|SRInitDone)$", r"VSS\\Diag\\SystemRestore")]
 
 
@@ -209,8 +210,8 @@ OWN = re.compile(r"(?i)[/\\]kernice[/\\](state([/\\]|$)|settings\.json$|undo\.|k
 
 
 def own(k, pic):
-    """Its own notes, the folders that are only there because of them, and what macOS installs by itself while this runs."""
-    return OWN.search(k) or k.startswith("pkg|com.apple.pkg.") or k.startswith("dir|") and any(OWN.search(x) and x.startswith((k + "/", k + "\\")) for x in pic)
+    """Its own notes, and the folders that are only there because of them."""
+    return OWN.search(k) or k.startswith("dir|") and any(OWN.search(x) and x.startswith((k + "/", k + "\\")) for x in pic)
 
 
 def noise(k):

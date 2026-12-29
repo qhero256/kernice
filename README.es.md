@@ -157,7 +157,7 @@ Estas cifras salen de pruebas de verdad en los equipos de GitHub. Tu PC dará ot
 | **Windows Server 2025 con 16 GB:** lo mismo | 2,81 GB | **1,50 GB** |
 | **Ubuntu 24.04 con un programa de 1,5 GB abierto:** memoria en uso | 2,66 GB | **1,99 GB** |
 
-- **Kernice casi no gasta:** de 10 a 14 MB con su ventana abierta en Linux, de 15 a 23 MB en Windows y de 12 a 14 MB en Mac (Intel), más el
+- **Kernice casi no gasta:** de 10 a 14 MB con su ventana abierta en Linux, de 15 a 23 MB en Windows y de 12 a 17 MB en Mac, más el
   navegador que dibuja la ventana. Al cerrarla no queda nada funcionando, salvo el icono junto al reloj, si lo quieres (4 MB en Linux, 9 MB
   en Windows y de 10 a 14 MB en Mac).
 - **Volver atrás es rápido:** entre 3 y 8 segundos para devolverlo todo.

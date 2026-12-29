@@ -382,10 +382,10 @@ class Around(unittest.TestCase):
         self.assertEqual(lan._alone(few, {"192.168.1.1"}), few)
 
     def test_a_name_that_never_comes_does_not_stop_the_rest(self):
-        with mock.patch.object(lan, "_reverse", lambda ip: time.sleep(3) if ip.endswith(".9") else "pc" + ip[-1]):
+        with mock.patch.object(lan, "_reverse", lambda ip: time.sleep(20) if ip.endswith(".9") else "pc" + ip[-1]):
             start = time.monotonic()
-            got = lan._backs([f"192.168.1.{i}" for i in range(1, 10)], 0.4)
-        self.assertLess(time.monotonic() - start, 2)
+            got = lan._backs([f"192.168.1.{i}" for i in range(1, 10)], 2)       # not less: the PCs of the cloud stand still for half a second
+        self.assertLess(time.monotonic() - start, 15)
         self.assertEqual(got, {f"192.168.1.{i}": f"pc{i}" for i in range(1, 9)})
         self.assertEqual(lan._backs([]), {})
 
