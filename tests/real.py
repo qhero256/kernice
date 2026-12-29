@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 WIN, MAC = os.name == "nt", sys.platform == "darwin"
@@ -75,7 +76,7 @@ def linux(out, root):
         lines(["gsettings", "list-recursively"], "gsettings", out, r"(?<=\S)\s+(?=\S+\s)")
         lines(["systemctl", "--user", "list-unit-files", "--no-legend", "--plain"], "userunit", out, r"\s+")
         return
-    for d in ("/etc", "/opt/kernice", "/usr/local/bin", "/usr/local/sbin", "/usr/local/etc", "/usr/local/share/applications", "/usr/local/share/icons", "/var/lib/kernice", "/usr/share/applications", "/usr/share/polkit-1", "/usr/share/icons/hicolor/scalable/apps", "/boot/loader", "/usr/lib/systemd/system"):
+    for d in ("/etc", "/opt/kernice", "/usr/local/bin", "/usr/local/sbin", "/usr/local/etc", "/usr/local/share/applications", "/usr/local/share/icons", "/var/lib/kernice", "/usr/share/applications", "/usr/share/polkit-1", "/usr/share/icons/hicolor/scalable/apps", "/usr/share/icons/hicolor/128x128/apps", "/boot/loader", "/usr/lib/systemd/system"):
         files(d, out)
     lines(["sysctl", "-a"], "sysctl", out)
     lines(["systemctl", "list-unit-files", "--no-legend", "--plain"], "unit", out, r"\s+")
@@ -103,8 +104,13 @@ def mac(out, root):
     lines(["launchctl", "list"], "job", out, r"$")
     if root:
         lines(["pmset", "-g", "custom"], "pmset", out, r"\s+(?=\S+$)")
+        if out.get("pmset|SleepServices") == out.get("pmset|powernap"):      # the same switch with two names: Apple writes the second one the first time anyone touches it
+            out.pop("pmset|SleepServices", None)
         lines(["sysctl", "-a"], "sysctl", out)
         lines(["pkgutil", "--pkgs"], "pkg", out, "$")
+        lines(["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate", "--getstealthmode"], "wall", out, "$")
+        for n in sh(["networksetup", "-listallnetworkservices"])[1].splitlines()[1:]:
+            out[f"dns|{n}"] = sh(["networksetup", "-getdnsservers", n])[1].strip()
 
 
 KEYS = r"""HKLM\SYSTEM\CurrentControlSet\Control
@@ -192,18 +198,19 @@ ALONE = [re.compile(x) for x in (
     r"^sysctl\|(fs\.(dentry|inode|file-nr|quota)|kernel\.(random|ns_last_pid|pty\.nr|perf_|tainted)|kern\.(proc|num|timer|monotonic|tty|memorystatus|bootsig|sleep|wake|.*count|.*time|ipc)|vm\.(stats|swapusage|page|.*_count|loadavg|compressor)|net\.(netfilter|inet|link|necp|soflow|mptcp|qos|cfil|.*stat)|debug|machdep|dev\.|hw\.)",
     r"^sys\|.*(/pages_|/usage|/stat|/nr_|/swapin|hwpoison|/ksm/(full|general)|khugepaged/(full|pages)|/damon)",
     r"^file\|.*(/\.cache/|ld\.so\.cache|/etc/(resolv|mtab|adjtime|cups)|\.log$|/etc/ssl/|/etc/(group|passwd|shadow|gshadow|subuid|subgid)-?$)",
-    r"^(active|job)\|", r"^dir\|.*/\.cache", r"/\.config/dconf",      # that file is a box: what it holds is compared one by one in «gsettings»
-    r"\\(Explorer\\(UserAssist|RecentDocs|SessionInfo|FeatureUsage|StartupApproved\\None)|W32Time|Dhcp|Tcpip\\Parameters\\Interfaces|Lsa\\|Session Manager\\PendingFile|Prefetcher|Winlogon\\(GPExt|Notif)|WindowsUpdate\\(Auto|Orch)|DeliveryOptimization\\(State|Usage)|BITS|hivelist|Watchdog|ShellCompat|Group Policy|IrisService|ContentDeliveryManager\\(Cre|Hea|Ren)|UsoSvc|RADAR|Multimedia\\Audio|AppReadiness|SPP|SoftwareProtection|Usage|Telemetry|DiagTrack|Superfetch|Cryptography|SystemCertificates|DirectInput|Windows Error Reporting|RunMRU|DeviceAccess|Security and Maintenance|Action Center|BitBucket\\Volume|Census|AppCompatFlags|InstalledWin32AppsRevision)|\\(MuiCache|RestartManager|IconLayouts|UIOrderList|AppsConstraintIndex)|Winlogon\|ParseAutoexec",
+    r"^(active|job)\|", r"^unit\|\S+\.scope", r"^dir\|.*/\.cache", r"/\.config/dconf",      # that file is a box: what it holds is compared one by one in «gsettings»
+    r"\\(Explorer\\(UserAssist|RecentDocs|SessionInfo|FeatureUsage|StartupApproved\\None)|W32Time|Dhcp|Tcpip\\Parameters\\Interfaces|Lsa\\|Session Manager\\PendingFile|Prefetcher|Winlogon\\(GPExt|Notif)|WindowsUpdate\\(Auto|Orch)|DeliveryOptimization\\(State|Usage)|BITS|hivelist|Watchdog|ShellCompat|Group Policy|IrisService|ContentDeliveryManager\\(Cre|Hea|Ren)|UsoSvc|RADAR|Multimedia\\Audio|AppReadiness|SPP|SoftwareProtection|Usage|Telemetry|DiagTrack|Superfetch|Cryptography|SystemCertificates|DirectInput|Windows Error Reporting|RunMRU|DeviceAccess|Security and Maintenance|Action Center|BitBucket\\Volume|Census|AppCompatFlags|InstalledWin32AppsRevision)|\\((Immutable)?MuiCache|MrtCache|RestartManager|IconLayouts|UIOrderList|AppsConstraintIndex)|Winlogon\|ParseAutoexec",
     r"^task\|", r"^defender\|(Computer|Quick)", r"^unit\|swapfile\.swap", r"^nft\|(#|table ip6? filter|chain (INPUT|FORWARD|OUTPUT) |type filter hook \w+ priority filter; policy accept)", r"^sysctl\|net\.ipv4\.tcp_(available|allowed)_congestion_control",
+    r"^sysctl\|net\.(ipv[46]\.(conf|neigh)\.enP\w+\.|core\.netdev_rss_key)",      # the second network card that the cloud plugs in and out of its machines whenever it wants
     r"^(appx|rule)\|.*StartExperiencesApp", r"\\Services\\(IsolationSession|DoSvc)\|Start$", r"SystemRestore\|(LastIndex|SRInitDone)$", r"VSS\\Diag\\SystemRestore")]
 
 
-OWN = re.compile(r"(?i)[/\\]kernice[/\\](state([/\\]|$)|undo\.|known\.json|.*\.lock$|power\.run$|tray|$)|[/\\]kernice$|/var/lib/kernice|RunNotification\|(StartupTNoti)?Kernice")      # its own notes: they go when it is removed
+OWN = re.compile(r"(?i)[/\\]kernice[/\\](state([/\\]|$)|settings\.json$|undo\.|known\.json|.*\.lock$|power\.run$|tray|$)|[/\\]kernice$|/var/lib/kernice|RunNotification\|(StartupTNoti)?Kernice")      # its own notes: they go when it is removed
 
 
 def own(k, pic):
-    """Its own notes, and the folders that are only there because of them."""
-    return OWN.search(k) or k.startswith("dir|") and any(OWN.search(x) and x.startswith((k + "/", k + "\\")) for x in pic)
+    """Its own notes, the folders that are only there because of them, and what macOS installs by itself while this runs."""
+    return OWN.search(k) or k.startswith("pkg|com.apple.pkg.") or k.startswith("dir|") and any(OWN.search(x) and x.startswith((k + "/", k + "\\")) for x in pic)
 
 
 def noise(k):
@@ -241,7 +248,12 @@ def newest(folder):
 
 def install(package):
     t = time.time()
-    if WIN:
+    if WIN and os.environ.get("KERNICE_WEB"):       # as people do it: one line in PowerShell
+        got = sh(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "Get-Content -Raw $env:K_SCRIPT | iex"], env={"K_SCRIPT": str(HERE.parent.parent / "install.ps1"), "KERNICE_FROM": str(package.parent)})
+        text = got[1] + got[2]
+        if not Path(r"C:\Program Files\Kernice\app\kernice.py").exists():
+            got = (1, "", "")
+    elif WIN:
         log = package.with_suffix(".txt")
         got = sh([str(package), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/LOG={log}"])
         text = log.read_text("utf-8-sig", errors="replace") if log.exists() else ""
@@ -250,19 +262,150 @@ def install(package):
         if package.name.endswith(".tar.gz"):        # the one that is inside
             sh(["tar", "-xzf", str(package), "-C", str(package.parent)])
             script = package.parent / package.name.replace("-linux.tar.gz", "") / "install.sh"
-        got = sh(["sh", str(script)], env={"KERNICE_FROM": str(package.parent)})
+            got = sh(["sh", str(script)])
+        else:                                       # as people do it: read through a pipe
+            got = sh(["sh", "-c", 'sh < "$1"', "sh", str(script)], env={"KERNICE_FROM": str(package.parent), **({"DISPLAY": ":7"} if os.environ.get("KERNICE_SCREEN") else {})})
         text = got[1] + got[2]
     print(f"[{time.time() - t:6.1f} s] installed {package.name} → {got[0]}\n" + text[-3000 if got[0] else -400:], flush=True)
     if got[0]:
         sys.exit("it did not install")
 
 
+# ------------------------------------------------------------------------------------------------------------------ what it spends
+def inside():
+    """(its folder, its Python)."""
+    at = r"C:\Program Files\Kernice" if WIN else "/Library/Application Support/Kernice/program" if MAC else "/opt/kernice"
+    return at, at + r"\python\python.exe" if WIN else at + "/python/bin/python3" if MAC else "/usr/bin/python3"
+
+
+def spent(pid):
+    """(MB that are only of it, seconds of processor since it started)."""
+    if WIN:
+        got = sh(["powershell", "-NoProfile", "-Command", f"$p = Get-Process -Id {int(pid)}; '{{0}} {{1}}' -f $p.PrivateMemorySize64, [int64]($p.CPU * 1000)"], 60)[1].split()
+        return int(got[0]) / (1 << 20), int(got[1]) / 1000
+    if MAC:
+        import ctypes
+        cpu, got = sh(["ps", "-o", "time=", "-p", str(pid)])[1], (ctypes.c_uint64 * 40)()      # «Memory» of Activity Monitor: without what it shares with all the others
+        if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(int(pid), 0, ctypes.byref(got)):
+            raise OSError(f"the memory of {pid} cannot be read")
+        return got[9] / (1 << 20), sum(float(x) * 60 ** i for i, x in enumerate(reversed(cpu.split(":"))))
+    rows = dict(re.findall(r"(\w+):\s+(\d+) kB", sh([*SUDO, "cat", f"/proc/{pid}/smaps_rollup"])[1]))
+    ticks = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(rows["Private_Dirty"]) + int(rows["Private_Clean"])) / 1024, (int(ticks[11]) + int(ticks[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def icons():
+    """The icon next to the clock, if this machine has where to put it."""
+    if WIN:
+        return [int(x) for x in sh(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | ? { $_.CommandLine -like '*import tray*' -and $_.Name -match 'python' } | % ProcessId"], 60)[1].split()]
+    return [int(x) for x in sh(["pgrep", "-f", "import tray"])[1].split()]
+
+
+def asked(url, path, body, key=""):
+    """What the page would ask to the window."""
+    q = urllib.request.Request(f"{url}/api/{path}", json.dumps(body).encode(), {"X-Kernice": key, "Content-Type": "application/json"})      # noqa: S310 — it is 127.0.0.1
+    with urllib.request.urlopen(q, timeout=60) as r:      # noqa: S310
+        return json.load(r)
+
+
+def opened(wait=0):
+    """A window without its browser: (address, key, process)."""
+    at, python = inside()
+    window = subprocess.Popen([python, "-I", "-B", os.path.join(at, "app", "kernice.py"), "open"], stdout=subprocess.PIPE, text=True, env={**os.environ, "KERNICE_URL": "1"})
+    try:
+        url, once = window.stdout.readline().strip().split("/#")
+        time.sleep(wait)
+        return url, asked(url, "enter", {"once": once})["key"], window
+    except BaseException:
+        window.kill()
+        raise
+
+
+def light():
+    """What Kernice takes from the PC, against a ceiling (K64)."""
+    def under(what, value, top, unit):
+        print(f"SPENDS {what}: {value:.2f} {unit} (at most {top})", flush=True)
+        if value > top:
+            BAD.append(f"it spends too much: {what} {value:.2f} {unit}, and the most is {top}")
+    if not (there := icons()):
+        print("SPENDS icon: there is none here", flush=True)
+    for pid in there:
+        mb, cpu = spent(pid)
+        time.sleep(30)
+        under("icon, memory", mb, 25 if MAC else 12, "MB")
+        under("icon, processor in 30 s", spent(pid)[1] - cpu, 0.1, "s")
+    url, key, window = opened(1)
+    try:
+        under("window just opened, memory", spent(window.pid)[0], 30, "MB")
+        for page in ("hello", "live", "memory"):
+            asked(url, page, {}, key)
+        cpu = spent(window.pid)[1]
+        for _ in range(8):       # what the first page does while somebody looks at it
+            asked(url, "memory", {}, key)
+            time.sleep(4)
+        mb, now = spent(window.pid)
+        under("window in use, memory", mb, 45, "MB")
+        under("window in use, processor in 32 s", now - cpu, 0.6, "s")
+    finally:
+        window.kill()
+
+
+def timers():
+    """What is automatic does run, at the first go, with every rule due; and when nothing is due it costs next to nothing."""
+    at, python = inside()
+    code = """import json, sys; sys.path.insert(0, sys.argv[1]); import auto, core
+f = auto.STATE / "auto-state.json"; mem = core.load(f, {})
+if sys.argv[2] == "due": mem["rules"] = {r["id"]: {"last": 1} for r in core.load(auto.FILE, {})["rules"]}; core.save(f, mem)
+print(json.dumps(mem))"""
+
+    def mem(how="see"):
+        got = sh([*SUDO, python, "-I", "-B", "-c", code, os.path.join(at, "app"), how])
+        return json.loads(got[1]) if got[0] == 0 else BAD.append(f"timers: {got[2][-300:]}") or {}
+
+    def go(side):
+        t = time.time()
+        if WIN:
+            name = {"root": "system"}.get(side, side)
+            sh(["powershell", "-NoProfile", "-Command", f"for ($i = 0; $i -lt 200 -and (Get-ScheduledTask -TaskPath \\Kernice\\ -TaskName {name}).State -eq 'Running'; $i++) {{ sleep 1 }}"])      # it may be at it already
+            got = sh(["schtasks", "/run", "/tn", f"\\Kernice\\{name}"])
+            out = "267009"      # 0x800710E0: it had started by itself just before, and does not start twice
+            while out in ("267009", "2147946720") and time.time() - t < 280:
+                if out == "2147946720":
+                    sh(["schtasks", "/run", "/tn", f"\\Kernice\\{name}"])
+                time.sleep(1)
+                out = sh(["powershell", "-NoProfile", "-Command", f"(Get-ScheduledTaskInfo -TaskPath \\Kernice\\ -TaskName {name}).LastTaskResult"])[1].strip()
+        elif MAC:
+            what = "system/net.qhero.kernice" if side == "root" else f"gui/{os.getuid()}/net.qhero.kernice.user"
+            got = sh([*(SUDO if side == "root" else []), "launchctl", "kickstart", what])
+            out = "running"
+            while out == "running" and time.time() - t < 280:
+                time.sleep(1)
+                text = sh([*SUDO, "launchctl", "print", what])[1]
+                out = "running" if "state = running" in text else next(iter(re.findall(r"last exit code = (\S+)", text)), "?")
+        else:
+            got = sh([*SUDO, "systemctl", "start", f"kernice-{side}.service"])
+            out = sh(["systemctl", "show", "--value", "-p", "ExecMainStatus", f"kernice-{side}.service"])[1].strip()
+        print(f"[{time.time() - t:6.1f} s] automatic, {side} → {got[0]} {out}", flush=True)
+        if got[0] or out != "0":
+            BAD.append(f"automatic, {side}: {out} {(got[1] + got[2])[-300:]}")
+    mem("due")
+    sides = ["root", "user"] if WIN or MAC and sh(["launchctl", "print", f"gui/{os.getuid()}"])[0] == 0 or not (WIN or MAC) and os.path.isdir(f"/run/user/{os.getuid()}") else ["root"]
+    for side in sides:
+        go(side)
+    now = mem()
+    print("AUTOMATIC", json.dumps(now)[:2500], flush=True)
+    text = json.dumps(now)
+    if '"err.' in text:
+        BAD.append("automatic: " + text[max(0, text.index('"err.') - 200):][:500])
+    for side in sides:
+        go(side)
+
+
 def everything():
     """All that changes something, one after another."""
     rows = kernice("status")
     code = "import json,sys; sys.path.insert(0, sys.argv[1]); import optimize, tweaks, auto; print(json.dumps([optimize.plan(True), tweaks.listing(), auto.turn(True)]))"
-    at = r"C:\Program Files\Kernice" if WIN else "/Library/Application Support/Kernice/program" if MAC else "/opt/kernice"
-    python = at + r"\python\python.exe" if WIN else at + "/python/bin/python3" if MAC else "/usr/bin/python3"
+    at, python = inside()
     got = sh([python, "-I", "-B", "-c", code, os.path.join(at, "app")])
     if got[0]:
         sys.exit(got[2])
@@ -278,10 +421,12 @@ def everything():
     ids = [r["id"] for r in look.get("rows", []) if r.get("fix")] if isinstance(look, dict) else []
     print("GUARD", json.dumps(look)[:1200], flush=True)
     if ids:
-        do("guard_fix", {"ids": ids})
+        for f in (do("guard_fix", {"ids": ids}) or {}).get("failed", []):
+            if f.get("key") != "err.notcarried":      # AlmaLinux has no ClamAV of its own
+                BAD.append(f"guard_fix: {f}")
     do("guard_decoys", {"on": True})
     do("net_better", may=("net", "nothing"))
-    do("startup_add", {"path": sys.executable})
+    do("startup_add", {"path": "/System/Applications/Calculator.app" if MAC else sys.executable})
     do("power", {"what": "off", "when": {"in": 300}}, may=("does not let",))
     if WIN:
         apps = do("debloat_look") or {}
@@ -292,15 +437,26 @@ def everything():
     return rows
 
 
-# Windows is never still: its store, its menus and its search write at any time. Only a change where Kernice writes is one of Kernice.
-OURS = re.compile(r"""(?i)kernice|^(mmagent|dns|rule|powercfg|bcd|file|dir|appx)\||^defender\|(Enable|PUA|Disable)|\\Policies\\|\\Services\\[^\\|]+\|Start$|\\Run\||StartupApproved|\|(SvcHostSplit|PagingFiles|HibernateEnabled|fDenyTS|EnableLUA)
+# Windows and macOS are never still: their stores, their menus and their clouds write at any time. Only a change where Kernice writes is one of Kernice.
+OURS_MAC = re.compile(r"""(?i)kernice|net\.qhero|^(pmset|disabled|wall|dns|file|dir|app|pkg)\||SoftwareUpdate\|(ConfigDataInstall|CriticalUpdateInstall|Automatic\w+)$|NSAutomaticWindowAnimationsEnabled$|com\.apple\.dock\|(launchanim|expose-animation-duration)$
+|loginwindow\|TALLogoutSavesState$|com\.apple\.alf\|(globalstate|stealthenabled)$""".replace("\n", ""))
+OURS = OURS_MAC if MAC else re.compile(r"""(?i)kernice|^(mmagent|dns|rule|powercfg|bcd|file|dir|appx)\||^defender\|(Enable|PUA|Disable)|\\Policies\\|\\Services\\[^\\|]+\|Start$|\\Run\||StartupApproved|\|(SvcHostSplit|PagingFiles|HibernateEnabled|fDenyTS|EnableLUA)
 |ContentDeliveryManager\||Explorer\\Advanced\||GameBar|GameDVR|GameConfigStore|Themes\\Personalize|WindowMetrics|Notifications\\Settings\||PushNotifications\|ToastEnabled|BackgroundAccessApplications\||\\Cursors|SystemRestore(\|.*)?$|Internet Settings\|""".replace("\n", ""))
+
+
+def gone():
+    """In Windows the uninstaller goes on in a copy of itself."""
+    for _ in range(120):
+        if not WIN or not any(Path(r"C:\Program Files\Kernice").glob("unins*.exe")):
+            break
+        time.sleep(1)
+    time.sleep(2)
 
 
 def report(title, keys, *pics):
     keys = sorted(k for k in keys if not noise(k))
-    ours = [k for k in keys if not WIN or OURS.search(k)]
-    print(f"\n===== {title}: {len(ours)}, and {len(keys) - len(ours)} of Windows itself", flush=True)
+    ours = [k for k in keys if not (WIN or MAC) or OURS.search(k)]
+    print(f"\n===== {title}: {len(ours)}, and {len(keys) - len(ours)} of the system itself", flush=True)
     for k in ours[:200]:
         print("  ", k[:170], " | ".join(str(p.get(k))[:60] for p in pics))
     for k in [k for k in keys if k not in ours][:40]:
@@ -324,14 +480,35 @@ def main(folder):
     new = differ(before, ready) - alone
     report("what the installer puts", {k for k in new if not re.search(r"(?i)[/\\]kernice[/\\](app|ui|python|program)", k)}, before, ready)
     # The installer only puts things with the name of Kernice. What else moved while it worked was the system waking up.
-    alone |= {k for k in new if not re.search("(?i)kernice", f"{k} {ready.get(k)}")} if WIN else set()
+    alone |= {k for k in new if not re.search("(?i)kernice", f"{k} {ready.get(k)}")} if WIN or MAC else set()
+    light()
     everything()
+    timers()
     after = picture()
     changed = differ(ready, after) - alone
     if len(report("what it changed", changed, ready, after)) < 8:
         BAD.append("it changed nothing")
     again = kernice("history")
     print("HISTORY", len(again or []))
+    # Kernice goes and what it improved stays; it comes back, and still knows how to undo it all.
+    kernice("uninstall", "--keep", data=False)
+    gone()
+    kept = picture()
+    lost = report("what went with it and had to stay", {k for k in changed if kept.get(k) != after.get(k) and "kernice" not in f"{k} {after.get(k)}".lower() and not own(k, after)
+                                                       and not re.match(r"dir\|.*\.wants$", k)}, ready, after, kept)
+    if lost:
+        BAD.append(f"{len(lost)} improvements did not stay")
+    if os.path.exists(os.path.join(inside()[0], "app", "kernice.py")):
+        BAD.append("Kernice is still there after removing it with --keep")
+    install(package)
+    more = kernice("history")
+    if len(more or []) < len(again or []):
+        BAD.append(f"it came back and forgot what it had changed: {len(again or [])} → {len(more or [])}")
+    page = os.path.join(inside()[0], "ui", "app.js")        # a piece of it got lost: installing it again is what anybody would try
+    sh([*SUDO, sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", page])
+    install(package)
+    if not os.path.getsize(page) or len(kernice("history") or []) < len(more or []):
+        BAD.append("installing it on top of itself does not mend it, or makes it forget")
     got = do("restore")
     print("RESTORE", json.dumps(got)[:1500])
     for f in (got or {}).get("failed", []):
@@ -343,11 +520,7 @@ def main(folder):
     if WIN:
         un = next(Path(r"C:\Program Files\Kernice").glob("unins*.exe"))
         print("UNINSTALL", sh([str(un), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])[0])
-        for _ in range(60):      # it goes on in a copy of itself
-            if not un.exists():
-                break
-            time.sleep(1)
-        time.sleep(2)
+        gone()
     else:
         kernice("uninstall", data=False)
     end = picture()

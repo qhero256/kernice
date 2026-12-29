@@ -30,7 +30,7 @@ PAGES.faults = (main) => {
   const mend = async (ids) => {
     const r = await job("repair", { ids });
     await load();
-    place.prepend(h("p", { class: "note good", text: t("repair.done", { n: r.done.length }) }), failures(r.failed, (f) => t(`rp.${f.id}`)) || "", r.restart ? restartNote() : "");
+    place.prepend(...repaired(r.done.length, r.failed, (f) => t(`rp.${f.id}`)), r.restart ? restartNote() : "");
   };
   const what = (e, d) => {
     const steps = e.advice.map((a) => a.startsWith("go.") ? link(GO[a.slice(3)] || a.slice(3), t(a)) : a.startsWith("rp.") ? (d.repairs.some((r) => r.id === a.slice(3)) ? btn(t(a), () => mend([a.slice(3)]), "small act") : null) : null).filter(Boolean);
@@ -58,9 +58,9 @@ function missing(place) {
   const show = (d) => {
     const libs = d.libs || [], boot = d.boot || [];
     if (!libs.length && !boot.length) return note(t("ms.none"), "good");
-    const pick = boxes(libs, (x) => ({ name: x.name, sub: [x.for && t("ms.for", { name: x.for }), t(`ms.${x.how}`)].filter(Boolean).join(" · "), on: x.how === "install" })), fix = async (ids) => {
+    const pick = boxes(libs, (x) => ({ name: x.name, sub: [x.for && t("ms.for", { name: x.for }), t(x.id === "directx" ? "ms.stays" : `ms.${x.how}`)].filter(Boolean).join(" · "), on: x.how === "install" })), fix = async (ids) => {
       const r = await job("missing_fix", { ids });
-      out.replaceChildren(note(t("repair.done", { n: r.done.length }), "good"), failures(r.failed, (f) => f.name || f.id) || "");
+      out.replaceChildren(...repaired(r.done.length, r.failed, (f) => (libs.find((x) => x.id === f.id) || {}).name || t("ms.boot")));
     };
     return [libs.length ? [h("h3", { text: t("ms.t") }), pick, h("div", { class: "bar", style: "margin-top:12px" }, btn(t("ms.go"), () => { const ids = pick.chosen().map((x) => x.id); return ids.length ? fix(ids) : toast(t("err.nothing"), true); }, "main act")), h("p", { class: "dim", text: t("ms.never") })] : null,
       boot.length ? [h("h3", { text: t("ms.boot") }), rows(boot.map((x) => line(why(x), "", x.how === "files" ? null : btn(t("repair.go1"), () => fix([x.id]), "small act"))))] : null];
@@ -76,7 +76,8 @@ PAGES.devices = (main) => {
     const fix = async (more) => {
       const x = await job("dev_fix", { id: r.id, more });
       const left = (x.left || []).map((w) => h("p", { text: why(w) }));
-      out.replaceChildren(h("div", { class: "note" }, x.done.length ? h("p", { text: t("dv.did", { n: x.done.length }) }) : null, left, x.failed.length ? h("p", { text: t("dv.nofix") }) : null,
+      const did = x.done.filter((d) => !(x.left || []).some((w) => w.k === d.k && w.a.name === d.a.name)).length;      // what is still there has not been fixed
+      out.replaceChildren(h("div", { class: "note" }, did ? h("p", { text: t("dv.did", { n: did }) }) : null, left, x.failed.length || did < x.done.length ? h("p", { text: t("dv.nofix") }) : null,
         x.ask ? h("div", { class: "bar" }, h("b", { text: t("dv.ask") }), r.id === "sound" ? btn(`♪ ${t("dv.listen")}`, () => tone(0), "small") : null, btn(t("dv.yes"), () => { out.replaceChildren(note(t("dv.great"), "good")); }, "small"), more ? null : btn(t("dv.no"), () => fix(true), "small act")) : null, more && x.ask ? h("p", { text: t("dv.shop") }) : null));
     };
     const go = r.why.find((w) => w.a && w.a.open);
@@ -88,7 +89,7 @@ PAGES.devices = (main) => {
   fill(hands, () => api("hands"), (d) => {
     const key = h("p", { class: "note", hidden: true });
     return card(h("h2", { text: t("hd.title") }), h("p", { class: "dim", text: t("hd.s") }), rows(Object.entries(d.state).filter(([, x]) => x.can).map(([k, x]) => {
-      const put = async (on) => { const r = await job("hands", { what: k, on }, { quiet: true }); key.hidden = !r.key; if (r.key) key.textContent = t(r.key, { name: x.name || "" }); return r; };
+      const put = async (on) => { const r = await job("hands", { what: k, on }, { quiet: true }); key.hidden = !r.key; if (r.key) key.textContent = bidi(t(r.key, { name: x.name || "" })); return r; };
       return line(t(`hd.${k}`), x.lasts === false ? t("hd.session") : "", x.can === "switch" ? sw(!!x.on, t(`hd.${k}`), put) : btn(t("ui.open"), () => put(true), "small"));
     })), key, h("details", {}, h("summary", { text: t("hd.help") }), h("ul", {}, d.help.map((k) => h("li", { text: t(k) })))));
   });
@@ -254,10 +255,11 @@ function sunrise(place) {
   const load = () => fill(place, () => api("waiting"), (d) => {
     const { offers, waits, report } = d, name = (w) => t(`of.n.${w.name}`) + (w.part ? ` · ${w.part}` : "");
     if (!d.can && !report) return null;
-    const pick = boxes(offers.filter((o) => o.name !== "virus" && o.name !== "disk"), (o) => ({ name: name(o), sub: t(`of.${o.name}.s`), on: !!o.now, right: t("repair.min", { n: o.min }) })), virus = offers.find((o) => o.name === "virus");
+    const pick = boxes(offers.filter((o) => o.name !== "virus" && o.name !== "disk"), (o) => ({ name: name(o), sub: t(`of.${o.name}.s`), on: !!o.now, right: t("repair.min", { n: o.min }) }), ME.os === "windows"), virus = offers.find((o) => o.name === "virus");
     const want = async () => { const names = pick.chosen().map((o) => o.name); if (!names.length) return toast(t("err.nothing"), true); await job("offline_want", { names }); load(); };
     return card(h("h2", { text: t("of.t") }), h("p", { class: "dim", text: t("of.s") }),
-      report ? h("div", { class: `note ${report.jobs.every((j) => j.ok) ? "good" : "warn"}` }, h("p", {}, h("b", { text: t("of.report", { name: day(report.t, true) }) })), report.jobs.map((j) => h("p", { text: `${name(j)}: ${j.bad ? t("of.found", { n: j.bad }) : t(j.ok ? "of.ok" : "of.no")}` })), btn(t("ui.ok"), async () => { await job("offline_seen", {}, { quiet: true }); load(); }, "small")) : null,
+      report ? h("div", { class: `note ${report.jobs.every((j) => j.ok) ? "good" : "warn"}` }, h("p", {}, h("b", { text: t("of.report", { name: day(report.t, true) }) })), report.jobs.map((j) => h("p", { text: `${name(j)}: ${j.bad ? t("of.found", { n: j.bad }) : t({ done: "of.did", ill: "of.ill" }[j.how] || (j.ok ? "of.ok" : "of.no"))}` })),
+        report.jobs.some((j) => j.how === "done") ? btn(t("of.how"), async () => { await job("offline_how"); load(); }, "small act") : btn(t("ui.ok"), async () => { await job("offline_seen", {}, { quiet: true }); load(); }, "small")) : null,
       waits.length ? h("div", { class: "note" }, h("p", {}, h("b", { text: t("of.waits") })), waits.map((w) => h("p", { text: name(w) })), h("div", { class: "bar" }, h("span", { text: t("of.when") }), btn(t("of.cancel"), async () => { await job("offline_cancel"); if (waits.some((w) => w.name === "check")) await job("disk_cancel"); load(); }, "small act"))) : null,
       pick.childElementCount ? h("details", { open: offers.some((o) => o.now) }, h("summary", { text: t("of.pick") }), pick, h("div", { class: "bar", style: "margin-top:12px" }, btn(t("of.want"), want, "act"), virus ? btn(t("of.virus"), async () => { if (await ask({ title: t("of.virus"), body: t("of.virus.s"), yes: t("of.virus.go") })) await job("offline_virus"); }, "act") : null)) : null);
   });
@@ -295,7 +297,9 @@ PAGES.renew = (main) => {
     const run = async (s, args = {}) => {
       if ((s.id === "again" || s.id === "reset") && !copied.checked) { said.replaceChildren(note(t("err.copyfirst"), "warn")); return copied.focus(); }
       const r = await job("renew", { id: s.id, copied: copied.checked, ...args });
-      said.replaceChildren(note(r.opened ? t(`rn.o.${r.opened}`) : t(!r.pieces ? "rn.none" : r.pieces < 0 ? "rn.some" : "rn.fixed", { n: r.pieces }), "good"));
+      const left = r.left || [];
+      said.replaceChildren(...(left.length && !r.pieces ? [] : [note(r.opened ? t(`rn.o.${r.opened}`) : t(!r.pieces ? "rn.none" : r.pieces < 0 ? "rn.some" : "rn.fixed", { n: r.pieces }), "good")]),
+        ...(left.length ? [note(t("rn.left", { names: left.slice(0, 20).join(", ") }), "warn")] : []));
       said.scrollIntoView({ block: "center" });
     };
     const act = (s) => s.id === "again" && ME.os === "windows" ? [btn(t("rn.again.pick"), async () => { const [path] = await pickPath("iso"); if (path) await run(s, { path }); }, "small act"), btn(t("rn.go"), () => run(s), "act")]

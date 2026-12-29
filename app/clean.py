@@ -12,7 +12,8 @@ from pathlib import Path
 
 import machine
 import memory
-from core import OS, WINDIR, action, needs_root, ok, ps, run, size_of, tool, who, wipe
+from core import OS, WINDIR, action, needs_root, ok, ps, run, size_of, tool, who
+from reach import wipe
 
 DAY = 86400
 PLACES = {}   # id → {"side", "advised", "size", "do"}
@@ -140,8 +141,10 @@ def _logs(_ctx):
 
 
 def _snaps():
-    rows = [r.split() for r in run(["snap", "list", "--all"], 30)[1].splitlines()] if tool("snap") else []
-    return [(r[0], r[2]) for r in rows if len(r) > 4 and "disabled" in r[-1] and r[2].isdigit()]
+    """The versions of before. A program the person turned off has all of its versions like that: those are the program, and stay."""
+    rows = [r for r in (x.split() for x in run(["snap", "list", "--all"], 30)[1].splitlines()) if len(r) > 4] if tool("snap") else []
+    live = {r[0] for r in rows if "disabled" not in r[-1]}
+    return [(r[0], r[2]) for r in rows if r[0] in live and "disabled" in r[-1] and r[2].isdigit()]
 
 
 @order("snaps", "linux", "root", lambda: sum(size_of(f"/var/lib/snapd/snaps/{n}_{r}.snap") for n, r in _snaps()))
@@ -204,6 +207,7 @@ def _bin():
     import ctypes
 
     class Info(ctypes.Structure):
+        _pack_ = 1 if ctypes.sizeof(ctypes.c_void_p) == 4 else 8        # Windows of 32 bits has it without gaps
         _fields_ = [("cb", ctypes.c_ulong), ("size", ctypes.c_longlong), ("items", ctypes.c_longlong)]
     i = Info(cb=ctypes.sizeof(Info))
     ctypes.windll.shell32.SHQueryRecycleBinW(None, ctypes.byref(i))

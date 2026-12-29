@@ -7,15 +7,15 @@ PAGES.memory = (main) => {
   const place = h("div"), list = h("div", { class: "rows" }), deep = h("input", { type: "checkbox" });
   let bar = null, names = "";
   main.append(head("memory", btn(t("memory.go"), async () => { const r = await job("squeeze", { deep: deep.checked }); toast(t("memory.freed", { size: r.freed, free: r.after.total - r.after.used })); }, "main act")), place,
-    h("label", { class: "bar" }, deep, h("span", { text: t("memory.deep") })), card(h("h2", { text: t("memory.apps") }), h("p", { class: "dim", text: t("memory.apps.why") }), list));
+    ME.os === "linux" ? h("label", { class: "bar" }, deep, h("span", { text: t("memory.deep") })) : "", card(h("h2", { text: t("memory.apps") }), h("p", { class: "dim", text: t("memory.apps.why") }), list));
   live((d) => {
-    if (bar) bar = recore(bar, d); else place.append(bar = core(d));
+    if (bar) bar = recore(bar, d); else place.replaceChildren(bar = core(d));
     const now = d.apps.slice(0, 25), key = now.map((a) => a.name + a.asleep + Math.round(a.mem / 2e7)).join();
     if (key === names || list.contains(document.activeElement)) return;
     names = key;
     list.replaceChildren(...now.map((a) => h("div", { class: "row" }, h("span", { class: "grow" }, h("b", { text: a.name }), h("div", { class: "meter" }, h("i", { style: `width:${Math.min(100, a.mem * 100 / d.mem.total)}%` }))), a.asleep && tag(t("mem.asleep"), "ice"), h("span", { class: "num dim", text: size(a.mem) }),
       a.can ? btn(t(a.asleep ? "memory.wake" : "memory.sleep"), async () => { names = ""; await job(a.asleep ? "wake" : "sleep", { names: [a.name] }, { quiet: true }); }, "small") : null)));
-  });
+  }, undefined, undefined, (e) => place.replaceChildren(note(e.message, "bad")));
 };
 
 /** What a program is and whether it is missed: the same words in what starts and in what is uninstalled. */

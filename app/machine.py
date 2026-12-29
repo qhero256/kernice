@@ -18,6 +18,7 @@ if WIN:
     import win
 
 GB = 1 << 30
+CARRIED = (8, 9, 10, 11, 14, 30, 31, 32)       # SMBIOS, type 3: portable, laptop, notebook, hand held, sub notebook, tablet, convertible, detachable
 DISPLAY = r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
 
 
@@ -35,6 +36,18 @@ def battery():
         return there, there and s[0] == 0
     out = run(["pmset", "-g", "batt"], 10)[1]
     return "InternalBattery" in out, "Battery Power" in out
+
+
+def laptop():
+    """Whether it is one of those that carry a battery, although it does not show up: the board says in which kind of box it is."""
+    if battery()[0]:
+        return True
+    if LINUX:
+        return read("/sys/class/dmi/id/chassis_type") in map(str, CARRIED)
+    if WIN:
+        import upgrade
+        return any(kind == 3 and len(b) > 5 and b[5] & 0x7F in CARRIED for kind, b, _ in upgrade.pieces(upgrade.table()))
+    return "MacBook" in run(["system_profiler", "SPHardwareDataType"], 20)[1]
 
 
 def gpus():

@@ -205,7 +205,7 @@ class Waiting(unittest.TestCase):
         warnings.simplefilter("ignore", ResourceWarning)      # who waits is left running on purpose
         self.said, self.closed, self.asked, self.todo, self.idle, self.blocks, self.end = [], [], [], [], [0], [], False
         if DAEMON:
-            self.address = f"unix:path={TMP}/{self.id().rpartition('.')[2]}"
+            self.address = f"unix:path={TMP}/{abs(hash(self.id())) % 10 ** 6}"      # the name of a socket has 107 letters at most
             self.daemon = subprocess.Popen([DAEMON, "--session", "--print-address", "--nofork", "--address=" + self.address], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.addCleanup(lambda: (self.daemon.kill(), self.daemon.wait(), self.daemon.stdout.close()))
             self.daemon.stdout.readline()
@@ -246,11 +246,13 @@ class Waiting(unittest.TestCase):
         self.end = True
         self.thread.join()
 
-    def until(self, test, limit=8):
+    def until(self, test, limit=60):          # it only takes that long when it goes wrong, or on a very busy PC
         end = time.monotonic() + limit
-        while not test() and time.monotonic() < end:
+        while not test():
+            if time.monotonic() > end:
+                self.fail(f"nothing after {limit} s: {power.state()} {core.read(power.STATE)!r} {self.said} {self.asked}")
             time.sleep(0.02)
-        return test()
+        return True
 
     def program(self, what, **when):
         out = power.power(QUIET, {"what": what, "when": when})
@@ -299,6 +301,16 @@ class Waiting(unittest.TestCase):
         self.assertTrue(self.until(lambda: not power.STATE.exists()))
         time.sleep(1.2)
         self.assertEqual(self.asked, [])
+
+    @unittest.skipUnless(DAEMON, "needs dbus-daemon")
+    def test_a_notice_needs_no_program(self):
+        """Not every PC has «notify-send». And without anybody to show it, nothing breaks nor waits."""
+        import auto
+        with patch(auto, "text", lambda key, lang, **a: "Tom & <b>Jerry</b>"), patch(auto, "run", lambda *a, **k: self.fail(a)):
+            auto.notify("x", "en")
+            self.assertEqual((self.said[0][0], self.said[0][3:7]), ("Kernice", ("Kernice", "Tom & <b>Jerry</b>", [], {})))
+            with unittest.mock.patch.dict(os.environ, DBUS_SESSION_BUS_ADDRESS="unix:path=/nowhere/at/all"):
+                self.assertIsNone(auto.notify("x", "en"))
 
     @unittest.skipUnless(DAEMON, "needs dbus-daemon")
     def test_somebody_comes_back(self):

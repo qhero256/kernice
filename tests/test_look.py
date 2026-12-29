@@ -5,6 +5,8 @@ import http.client
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -112,12 +114,56 @@ class Door(unittest.TestCase):
         self.assertIn("error", ME.api("open", url="file:///etc/passwd"))
         self.assertIn("error", ME.api("open", url="https://evil.example/"))
 
+    def test_a_window_of_the_version_before(self):
+        """It was updated with the window open: nothing is done with half of each."""
+        was, server.MINE = server.MINE, (0, 0, 0)
+        try:
+            self.assertEqual((ME.api("hello")["error"], ME.api("do", action="wake", args={"names": []})["error"]), ("err.updated", "err.updated"))
+            self.assertEqual((ME.api("jobs"), ME.api("nothing")["error"]), ([], "err.unknown"))
+        finally:
+            server.MINE = was
+        self.assertIn("version", ME.api("hello"))
+
     def test_key_once(self):
         server.ONCE[:] = ["one-time"]
         p = Page()
         self.assertEqual(p.ask("POST", "/api/enter", {"once": "other"})[0], 403)
         self.assertEqual(json.loads(p.ask("POST", "/api/enter", {"once": "one-time"})[1])["key"], server.KEY)
         self.assertEqual(p.ask("POST", "/api/enter", {"once": "one-time"})[0], 403)
+
+
+class Order(unittest.TestCase):
+    """That nobody gets lost: every page is in one module, no module is a long list, and each page says what it is for."""
+    def test_every_page_has_its_place(self):
+        main = (core.UI / "app.js").read_text(encoding="utf-8")
+        block = re.search(r"^const MODULES = \{(.*?)^\};", main, re.S | re.M).group(1)
+        modules = {m: re.findall(r'"(\w+)"', x) for m, x in re.findall(r"(\w+): \[(.*?)\]", block)}
+        inside = [x for some in modules.values() for x in some]
+        made = [x for f in core.UI.glob("*.js") for x in re.findall(r"^PAGES\.(\w+) =", f.read_text(encoding="utf-8"), re.M)]
+        self.assertEqual(sorted([*inside, "home", "guide"]), sorted(made))
+        self.assertLessEqual(len(modules), 7)
+        self.assertLessEqual(max(map(len, modules.values())), 6)
+        wanted = [f"nav.{m}" for m in modules] + [f"m.{m}.s" for m in modules] + [f"p.{x}{y}" for x in inside for y in ("", ".s", ".k")]
+        self.assertEqual([k for k in wanted if not ENGLISH.get(k)], [])
+        draws = re.search(r"^const ICONS = \{(.*?)^\};", main, re.S | re.M).group(1)
+        self.assertEqual([x for x in [*modules, *inside] if not re.search(rf"\b{x}: \"", draws)], [])
+        doors = re.findall(r': "(\w+)"', re.search(r"^const TROUBLES = \{(.*?)\};", main, re.M).group(1))
+        self.assertEqual([x for x in doors if x not in inside and x not in modules], [])
+
+    @unittest.skipUnless(shutil.which("node"), "it needs Node")
+    def test_no_name_twice(self):
+        """All the files of the window share their names: the second `const` with the same one stops its whole file."""
+        whole = "\n".join(f.read_text("utf-8") for f in sorted(core.UI.glob("*.js")))
+        got = subprocess.run([shutil.which("node"), "--check", "-"], input=whole, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(got.returncode, 0, got.stderr[-600:])
+        names = re.findall(r"(?m)^(?:async )?function\*? (\w+)", whole)
+        self.assertEqual(sorted({n for n in names if names.count(n) > 1}), [])
+
+    @unittest.skipUnless((core.ROOT_DIR / "AGENTS.md").exists(), "it is only in the author's PC")
+    def test_the_guide_for_who_follows(self):
+        """AGENTS.md names every module of the program, and none that is not there."""
+        text = (core.ROOT_DIR / "AGENTS.md").read_text(encoding="utf-8").split("## Módulos")[1].split("\n## ")[0]
+        self.assertEqual(sorted(re.findall(r"`(\w+\.py)`", text)), sorted(f.name for f in core.APP.glob("*.py")))
 
 
 class Everything(unittest.TestCase):

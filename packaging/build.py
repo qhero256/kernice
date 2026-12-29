@@ -89,6 +89,8 @@ def linux(to, prefix):
     put(share / "applications/kernice.desktop", "\n".join(["[Desktop Entry]", "Type=Application", "Name=Kernice", *lines, "Exec=kernice open", "Icon=kernice", "Terminal=false", "Categories=System;Settings;", "StartupNotify=true", "StartupWMClass=kernice", ""]))
     (share / "icons/hicolor/scalable/apps").mkdir(parents=True)
     shutil.copy(ROOT / "ui/kernice.svg", share / "icons/hicolor/scalable/apps/kernice.svg")
+    (share / "icons/hicolor/128x128/apps").mkdir(parents=True)      # a PC with the bare minimum may not have what reads an .svg
+    (share / "icons/hicolor/128x128/apps/kernice.png").write_bytes(png(128))
     asks = "".join(f"\n    <message{'' if code == 'en' else f' xml:lang={quoteattr(code)}'}>{escape(text)}</message>" for code, text in said("desk.ask"))
     put(to / "usr/share/polkit-1/actions/net.qhero.kernice.policy", f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
@@ -134,14 +136,15 @@ Description: {WHAT}
 """)
     put(tmp / "DEBIAN/postinst", f"#!/bin/sh\nset -e\n[ \"$1\" = configure ] || exit 0\n{READY}\n", 0o755)
     put(tmp / "DEBIAN/prerm", f"#!/bin/sh\nif [ \"$1\" = remove ]; then\n  {LEAVE}\nfi\n{CLEAN}\n", 0o755)
-    put(tmp / "DEBIAN/postrm", '#!/bin/sh\nif [ "$1" = purge ]; then rm -rf /var/lib/kernice; fi\nrmdir /opt/kernice 2>/dev/null || true\n', 0o755)
+    put(tmp / "DEBIAN/postrm", '#!/bin/sh\nif [ "$1" = purge ] && [ ! -e /var/lib/kernice/keep ]; then rm -rf /var/lib/kernice; fi\ncase "$1" in remove|purge) rm -f /opt/kernice/came /opt/kernice/made ;; esac\nrmdir /opt/kernice 2>/dev/null || true\n', 0o755)
     subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(tmp), str(DIST / f"kernice_{V}_all.deb")], check=True)
 
 
 def rpm(tmp):
     tree = tmp / "tree"
     linux(tree, "/usr")
-    files = "\n".join(["%dir /opt/kernice", "/opt/kernice/*", *(f"/{f.relative_to(tree)}" for f in sorted(tree.rglob("*")) if f.is_file() and f.relative_to(tree).parts[0] != "opt")])
+    folders = [f"%dir /{f.relative_to(tree)}" for f in sorted(tree.rglob("*")) if f.is_dir() and {"hicolor", "polkit-1"} & set(f.parts)]      # a system without them would keep them empty
+    files = "\n".join(["%dir /opt/kernice", "/opt/kernice/*", *folders, *(f"/{f.relative_to(tree)}" for f in sorted(tree.rglob("*")) if f.is_file() and f.relative_to(tree).parts[0] != "opt")])
     put(tmp / "kernice.spec", f"""%global __os_install_post %{{nil}}
 %global _build_id_links none
 Name: kernice
@@ -166,7 +169,7 @@ if [ "$1" = 0 ]; then
 fi
 {CLEAN}
 %postun
-if [ "$1" = 0 ]; then rm -rf /var/lib/kernice /opt/kernice; fi
+if [ "$1" = 0 ]; then rm -rf /opt/kernice; [ "$KERNICE_LEAVING" = keep ] || [ -e /var/lib/kernice/keep ] || rm -rf /var/lib/kernice; fi
 %posttrans
 {READY}
 %files
@@ -305,7 +308,7 @@ def exe(tmp):
 
 # --------------------------------------------------------------------------------------------------------------------- the icon
 def picture(n):
-    """The drawing of ui/kernice.svg, n×n: red, green, blue and how solid each dot is. Neither Windows nor Mac bring what reads an .svg."""
+    """The drawing of ui/kernice.svg, n×n: red, green, blue and how solid each dot is. Neither Windows nor Mac bring what reads an .svg, nor does every Linux."""
     def tile(x, y, left, top, w, h, r):          # how far is the edge of a rectangle with round corners (inside, below zero)
         a, b = abs(x - left - w / 2) - w / 2 + r, abs(y - top - h / 2) - h / 2 + r
         return math.hypot(max(a, 0), max(b, 0)) + min(max(a, b), 0) - r

@@ -371,6 +371,15 @@ def rescue():
     return len(pids)
 
 
+def over():
+    """A game cut by a blackout: its values (the processor at full power) go back. The administrator's side does it, as soon as there is one."""
+    import auto
+    flag = STATE / "game.on"
+    if flag.exists() and not auto.root_busy():
+        journal().undo("game")
+        flag.unlink()
+
+
 CHEAT = re.compile(r"^(easyanticheat|eac|beservice|battleye|vgc|vgk|faceit|ricochet|gameguard)", re.I)
 
 
@@ -388,6 +397,7 @@ def _mode(ctx, args):
             return False
     j.undo(group)     # what an earlier game could have left
     flag = STATE / "game.on"      # the automatic part leaves this game to us
+    STATE.mkdir(parents=True, exist_ok=True)
     flag.touch()
     try:
         full()
@@ -398,7 +408,7 @@ def _mode(ctx, args):
             elif LINUX and (u["total"] - u["used"]) / u["total"] < 0.5:
                 memory.squeeze_linux(ctx, 0.5)
             elif MAC:
-                run(["purge"], 60)
+                memory.squeeze_mac()
         ctx.say("play.ready")
         shield = any(CHEAT.match(p["name"]) for p in memory.processes())   # a game with a guard is not touched from outside
         pushed = set()

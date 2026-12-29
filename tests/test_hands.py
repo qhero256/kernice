@@ -36,7 +36,7 @@ class Desk(unittest.TestCase):
     """A Linux desktop that is only a dictionary."""
 
     def setUp(self):
-        self.has, self.deaf, self.programs = {}, False, {"gsettings"}
+        self.has, self.new, self.freed, self.deaf, self.programs = {}, {}, set(), False, {"gsettings"}
         self.env = {"XDG_CURRENT_DESKTOP": "X-Cinnamon", "XDG_SESSION_TYPE": "x11", "XDG_CONFIG_HOME": str(TMP / "config")}
         for where, name, what in ((core, "run", self.run_it), (hands, "run", self.run_it), (hands, "WIN", False), (hands, "MAC", False), (hands, "tool", lambda n: n if n in self.programs else None)):
             p = unittest.mock.patch.object(where, name, what)
@@ -44,11 +44,18 @@ class Desk(unittest.TestCase):
             self.addCleanup(p.stop)
         self.addCleanup(lambda: core.save(core.journal().path, []))
 
-    def run_it(self, cmd, *_a, **_k):
+    def run_it(self, cmd, *_a, env=None, **_k):
         if cmd[0] == "gsettings":
             place = " ".join(cmd[2:4])
             if place not in self.has:
                 return 1, "No such schema"
+            if env:         # what it comes with
+                return 0, self.new.get(place, "?") + "\n"
+            if cmd[1] == "reset":
+                self.has[place] = self.new[place]
+                self.freed.add(place)
+                return 0, ""
+            self.freed -= {place} if cmd[1] == "set" else set()
             if cmd[1] == "get":
                 return 0, self.has[place] + "\n"
             self.has.update({} if self.deaf else {place: cmd[4]})
@@ -66,6 +73,16 @@ class Desk(unittest.TestCase):
                 os.environ.pop(k, None)
             os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nowhere/at/all"
             return hands.hands(QUIET, {"what": what, "on": on}) if on is not None else hands._way(what)
+
+    def test_what_was_never_touched_goes_back_to_being_so(self):
+        """A value written down that is the one it comes with looks the same, until the desktop changes its mind."""
+        mouse, size = A11Y + "keyboard mousekeys-enable", "org.cinnamon.desktop.interface cursor-size"
+        self.has, self.new = {mouse: "false", size: "32"}, {mouse: "false", size: "24"}
+        self.do("mouse", True)
+        self.do("big", True)
+        self.assertEqual((self.has[mouse], self.freed), ("true", set()))
+        self.assertEqual(core.journal().undo("hands")[1], [])
+        self.assertEqual((self.has, self.freed), ({mouse: "false", size: "32"}, {mouse}))
 
     def test_on_and_off(self):
         before = {A11Y + "keyboard mousekeys-enable": "false", A11Y + "keyboard stickykeys-enable": "false", A11Y + "applications screen-keyboard-enabled": "false",

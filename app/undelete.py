@@ -2464,7 +2464,7 @@ def look_action(ctx, args):
 def _box():
     """The folder of the searches: only the administrator reads it, because it says what others deleted."""
     box = STATE / "undelete"
-    box.mkdir(parents=True, exist_ok=True)
+    box.mkdir(parents=True, exist_ok=True, mode=0o700)       # in Windows, Python itself leaves it to administrators only
     if not WIN:
         os.chmod(box, 0o700)
     return box
@@ -2576,7 +2576,7 @@ if WIN:
         k.GetFileInformationByHandle.argtypes = [w.HANDLE, ctypes.POINTER(_Info)]
         h = k.CreateFileW(str(path), access, 3, None, 3, flags, None)
         if h in (None, w.HANDLE(-1).value):
-            raise OSError(errno.EACCES, "CreateFile", str(path))
+            raise OSError(errno.ENOENT if ctypes.get_last_error() in (2, 3, 53, 67) else errno.EACCES, "CreateFile", str(path))      # it is not there, or its computer is not
         if flags:
             i = _Info()
             if not k.GetFileInformationByHandle(h, ctypes.byref(i)) or i.attr & 0x400 or not i.attr & 0x10:
@@ -2603,6 +2603,24 @@ if WIN:
         k, buf = win.k32, ctypes.create_unicode_buffer(32768)
         k.GetFinalPathNameByHandleW.argtypes = [w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD]
         return buf.value if 0 < k.GetFinalPathNameByHandleW(h, buf, 32768, how) < 32768 else ""
+
+
+def _ours(server):
+    """Whether that name or address of the network is this same PC, whatever way it is written."""
+    import socket
+    server = server.split("@")[0].lower()
+    if server.endswith(".ipv6-literal.net"):
+        server = server[:-17].replace("-", ":").replace("s", "%")
+    if server in ("localhost", socket.gethostname().lower(), socket.getfqdn().lower()):
+        return True
+    try:
+        for family, kind, _, _, address in socket.getaddrinfo(server, 0, type=socket.SOCK_DGRAM):
+            with contextlib.suppress(OSError), socket.socket(family, kind) as s:
+                s.bind(address)         # only an address of its own lets itself be taken
+                return True
+    except (OSError, UnicodeError):
+        pass
+    return False
 
 
 class Place:
@@ -2638,9 +2656,7 @@ class Place:
         self.top = self.open[()] = _hold(os.path.realpath(to))
         self.path = _final(self.top, 0)
         if self.path.upper().startswith("\\\\?\\UNC\\"):
-            import socket
-            server = self.path.split("\\")[4].lower()
-            if server in ("localhost", "::1", socket.gethostname().lower(), socket.getfqdn().lower()) or server.startswith("127.") or "--1.ipv6" in server:
+            if _ours(self.path.split("\\")[4]):
                 raise Refused("err.samedisk")
             return
         there, here = _win_disks(_final(self.top, 1)[:48]), _win_disks(rf"\\.\{p['id']}:")
@@ -2797,6 +2813,8 @@ def save_action(ctx, args):
     if d["id"] != book["disk"]:
         raise Refused("err.oldscan")
     _gentle()
+    if any("runs" in f for f in files):
+        _settle(p)              # what the system has put on top since the search has to be seen
     disk = _disk(d, p) if any("runs" in f for f in files) else None
     try:
         fs, _name, _ciphered, _copy, mark = system(disk) if disk else (None, "", False, False, b"")

@@ -15,7 +15,7 @@ import signal
 import time
 from pathlib import Path
 
-from core import LINUX, MAC, WIN, Refused, action, read, run, who
+from core import LINUX, MAC, USER, WIN, Refused, action, load, lock, read, run, save, who
 
 if WIN:
     import win
@@ -71,7 +71,7 @@ def processes():
     if MAC:
         for row in run(["ps", "-axo", "pid=,ppid=,uid=,rss=,comm="], 15)[1].splitlines():
             f = row.split(None, 4)
-            if len(f) == 5:
+            if len(f) == 5 and not re.fullmatch(r"\(.*\)", f[4]):      # «(name)» has already ended: only its line is left
                 app = re.search(r"/([^/]+)\.app/", f[4])
                 out.append({"pid": int(f[0]), "ppid": int(f[1]), "uid": int(f[2]), "mem": int(f[3]) * 1024, "path": f[4], "name": app[1] if app else os.path.basename(f[4])})
         return out
@@ -116,15 +116,21 @@ def apps(uid=None, least=25 * MB):
         g["swap"] += p.get("swap", 0)
         g["pids"].append(p["pid"])
         g["asleep"] |= p.get("state") == "T"
+    slept = load(USER / SLEPT, {}) if not LINUX else {}
+    for g in groups.values() if slept else ():
+        g["asleep"] = any(slept.get(str(p), [""])[0] == g["name"] for p in g["pids"])
     out = [dict(g, can=not KEEP.match(g["name"]) and not family & set(g["pids"])) for g in groups.values() if g["mem"] + g["swap"] >= least or g["asleep"]]
-    if WIN or MAC:
-        slept = set(SLEPT)
-        for g in out:
-            g["asleep"] = bool(slept & set(g["pids"]))
     return sorted(out, key=lambda g: -g["mem"])
 
 
-SLEPT = set()     # Windows and macOS do not say who is stopped: the ones this Kernice put to sleep
+SLEPT = "slept.json"     # Windows and macOS do not say who is stopped: {pid: [name, how]}. On disk, so that another Kernice can wake them
+
+
+def _noted(new, gone=()):
+    """Who was put to sleep is written down before it is done: whoever comes after can always wake them."""
+    with lock("slept"):
+        rows = {k: v for k, v in load(USER / SLEPT, {}).items() if k not in map(str, gone)}
+        save(USER / SLEPT, {**rows, **new})
 
 
 def _mounts(pid):
@@ -158,25 +164,29 @@ def sleep(names, uid=None, whole=True):
     names, pids = {n.lower() for n in names}, []
     for g in apps(uid, 0):
         if g["name"].lower() in names and g["can"] and not g["asleep"] and not (LINUX and any(map(_mounts, g["pids"]))):
-            if WIN and not whole:
-                for p in g["pids"]:
-                    win.efficient(p)
-                    win.trim(p)
-                continue
-            pids += [p for p in g["pids"] if _signal(p, True)]
-    SLEPT.update(pids)
+            soft = WIN and not whole
+            if not LINUX:
+                _noted({str(p): [g["name"], "soft" if soft else "still"] for p in g["pids"]})
+            pids += [p for p in g["pids"] if (win.efficient(p) if soft else _signal(p, True))]
     for p in pids:
-        if WIN:
-            win.trim(p)
-        elif LINUX:
-            page_out(p)
+        with contextlib.suppress(Exception):    # they are asleep already: giving their RAM back is only the rest
+            if WIN:
+                win.trim(p)
+            elif LINUX and _room() > 16 * MB:
+                Path(f"/proc/{p}/clear_refs").write_text("1")       # nobody will touch it until it wakes up: all of it can go
+                page_out(p, _cold(p), lambda: _room() < 16 * MB)
     return pids
 
 
 def wake(pids):
+    slept = {} if LINUX else load(USER / SLEPT, {})
     for p in pids:
-        _signal(p, False)
-        SLEPT.discard(p)
+        if slept.get(str(p), ["", ""])[1] == "soft":
+            win.efficient(p, False)
+        else:
+            _signal(p, False)
+    if any(str(p) in slept for p in pids):
+        _noted({}, pids)
 
 
 def awake_all(uid=None):
@@ -274,16 +284,24 @@ def squeeze_windows(ctx):
     win.privilege("SeProfileSingleProcessPrivilege")
     win.privilege("SeIncreaseQuotaPrivilege")
     win.privilege("SeDebugPrivilege")
-    front = win.session()
     rows = win.processes()
-    for i, (pid, _pp, name, path, used, session) in enumerate(rows):
+    for i, (pid, _pp, name, _path, used, _session) in enumerate(rows):
         if pid > 4 and pid != os.getpid() and used > 4 * MB and name.lower() not in ("memory compression", "registry", "audiodg.exe"):
             win.trim(pid)
-            if session and session == front and path and not KEEP.match(name):
-                win.efficient(pid)
         ctx.bar((i + 1) / len(rows))
     win.memory_list(3)
     win.memory_list(5)
+
+
+def squeeze_mac():
+    """For five seconds the system asks every program to give back what it can do without, as when memory runs short. None is closed.
+    `purge` is not used: measured, it frees nothing of what is in use and throws away the files at hand, so what is opened next takes longer."""
+    code = 1
+    try:
+        code = run(["memory_pressure", "-S", "-l", "warn", "-s", "5"], 60)[0]
+    finally:
+        if code:        # cut halfway, the warning would stay on. This takes it away: (whom it is for: 2, everyone) << 16 | (level: 1, all is well)
+            run(["sysctl", "kern.memorypressure_manual_trigger=131073"], 5)
 
 
 @action("squeeze", "root")
@@ -296,7 +314,7 @@ def squeeze(ctx, args):
     elif WIN:
         squeeze_windows(ctx)
     else:
-        run(["purge"], 60)
+        squeeze_mac()
     time.sleep(1.5)
     after = usage()
     return {"before": before, "after": after, "freed": max(0, before["used"] - after["used"])}

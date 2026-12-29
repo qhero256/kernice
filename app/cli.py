@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -241,10 +242,12 @@ def remove_(a):
     if not sure(t("cli.sure")):
         return
     do("leftovers", {"id": x["id"]})      # what it is has to be known before it goes
-    got = do("remove", {"id": x["id"], "with": p["with"]})
+    got = do("remove", {"id": x["id"], "with": p["with"], "orphans": p["orphans"]})
     if not got.get("removed") and not got.get("broken"):      # broken: its own uninstaller is gone, and only the leftovers can be taken
         out(t("cli.stays", name=x["name"]))
         return
+    if got.get("stays"):
+        out(t("remove.stays", at=got["stays"]))
     left = do("leftovers", {"id": x["id"]})["items"]
     mine = [i for i in left if i["sure"]]
     for i in left:
@@ -281,13 +284,14 @@ def history(_a):
 
 
 def called(r):
-    """The name of a change."""
-    key = str(r["key"])
-    if r["group"] in ("boost", "repair"):
-        return t(("" if key.startswith("rp.") else {"boost": "tw.", "repair": "rp."}[r["group"]]) + key)
-    if key.startswith("gpu:"):
+    """The name of a change, as the window says it (`called` in ui/app.js)."""
+    key, group = str(r["key"]), r.get("group")
+    if group == "boost" and key.startswith("gpu:"):
         return t("ga.gpu.fast")
-    return key[6:].split("|")[-1].removesuffix(".desktop") if key.startswith("start:") else t(key)
+    for k in (f"tw.{key}" if group == "boost" else f"hi.{group}" if group in ("mode", "battery") else key, f"rp.{key}"):
+        if t(k) != k:
+            return t(k)
+    return re.sub(r"\.desktop$", "", key[6:].split("|")[-1]) if key.startswith("start:") else re.sub("^wall:", "", key)
 
 
 def undo(a):
@@ -306,7 +310,7 @@ def restore(a):
         got = do("restore", {"remove": "--removed" in a})
         out(t("un.done", n=got["undone"]))
         for f in got["failed"]:
-            out(f"  ! {f['key']}: {f['why']}")
+            out(f"  ! {called({'group': '', **f})}: {t(f['why'], **f.get('a', {}))}")
 
 
 def mode(a):
@@ -349,7 +353,7 @@ def net(a):
 
 def speed(_a):
     got = do("net_speed", {})
-    show(got) or out(t("nt.speed", down=got["down"] / 1e6, up=got["up"] / 1e6, ms=got["ms"], busy=got["busy"]))
+    show(got) or out(t("nt.speed", down=round(got["down"] / 1e6, 1), up=round(got["up"] / 1e6, 1) if got["up"] else "?", ms=got["ms"], busy=got["busy"]))
 
 
 def guard(_a):
@@ -394,11 +398,15 @@ def here(words):
 def pack(a):
     got = do("pack", {"paths": here(a), "power": "max" if "--max" in a else "good"})
     show(got) or out(t("pk.done", size=got["size"], free=got["left"], n=got["ratio"], name=got["to"]))
+    if got.get("skipped"):
+        out("  " + t("pk.skipped", names=", ".join(got["skipped"])))
 
 
 def unpack(a):
     got = do("unpack", {"path": here(a)[0]})
     show(got) or out(got.get("to", ""))
+    if got.get("left"):
+        out("  " + t("pk.out", names=", ".join(got["left"])))
 
 
 def mend(a):
@@ -481,13 +489,20 @@ def lang(a):
 
 def uninstall(a):
     import setup
-    out(t("un.kernice"))
+    keep = "--keep" in a
+    out(t("un.kernice.keep" if keep else "un.kernice"))
     if not sure(t("cli.sure")):
         return
     kind = setup.how()
-    do("uninstall", {"keep": "--keep" in a, "pid": os.getpid()})
-    setup.last_trace()
-    out(t("un.folder" if kind == "folder" else "un.bye"))
+    try:
+        do("uninstall", {"keep": keep, "pid": os.getpid(), "anyway": "--anyway" in a})
+    except Refused as e:
+        if e.key == "err.undo":
+            out(t("un.anyway") + "\n  kernice uninstall --anyway")
+        raise
+    if not keep:
+        setup.last_trace()
+    out(t("un.folder" if kind == "folder" else "un.bye.keep" if keep else "un.bye"))
 
 
 def version(_a):

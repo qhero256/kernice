@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import platform
 import re
 import time
@@ -64,11 +65,16 @@ def _linux_set(n):
     for b in _bats():
         for end, start in (("charge_control_end_threshold", "charge_control_start_threshold"), ("charge_stop_threshold", "charge_start_threshold")):
             if (b / end).exists():
+                was = read(b / start)
                 if (b / start).exists():
                     put(b / start, 0)       # the start cannot be above the end, not even for a moment
                 good = put(b / end, n) or n == 60 and put(b / end, 80)     # some only know 80 and 100
-                if good and (b / start).exists() and n < 100:
-                    put(b / start, max(0, n - 5))
+                if (b / start).exists():
+                    if not good:
+                        put(b / start, was)      # nothing changed: neither does this
+                    elif n < 100:
+                        put(b / start, max(0, int(read(b / end) or n) - 5))
+                    journal().add("battery", "battery", {"at": str(b / start), "old": 0}, "battery")     # undone first: the start out of the way, and then each one goes back to its place
                 if good:
                     done = True
                     now = read(b / end)
@@ -146,7 +152,7 @@ FULL = {"lenovo": "normal", "acer": "0", "dell": "Standard", "hp": "Let HP manag
 
 
 def _open(door, value):
-    """Says it to the PC."""
+    """Says it to the PC. True if the PC answers that it took it, which only some do."""
     if door == "lenovo":
         was = _lenovo_state()
         codes = {"care": [8, 3] if was == "fast" else [3], "normal": [5] if was == "care" else [8], "fast": [5, 7] if was == "care" else [7]}[value]
@@ -154,7 +160,8 @@ def _open(door, value):
             _energy(c)
             time.sleep(0.3)
     elif door == "asus":
-        psj(ASUS + "Invoke-CimMethod -InputObject $x -MethodName DEVS -Arguments @{Device_ID=[uint32]0x00120057;Control_status=[uint32]$env:K_V}", 30, K_V=str(int(value)))
+        got = psj(ASUS + "Invoke-CimMethod -InputObject $x -MethodName DEVS -Arguments @{Device_ID=[uint32]0x00120057;Control_status=[uint32]$env:K_V}", 30, K_V=str(int(value)))
+        return any(v == 1 and not isinstance(v, bool) for v in (got[0] if got else {}).values())
     elif door == "acer":
         psj(ACER + "Invoke-CimMethod -InputObject $x -MethodName SetBatteryHealthControl -Arguments @{uBatteryNo=[byte]1;uFunctionMask=[byte]1;uFunctionStatus=[byte]$env:K_V;uReservedIn=[byte[]](0,0,0,0,0)}", 30, K_V=str(int(value)))
     elif door == "dell":
@@ -172,9 +179,9 @@ def _windows_set(n):
     if old == value:
         return n if door == "asus" or n == 100 else 80
     journal().add("battery", "battery", {"at": door, "old": old}, "battery")
-    _open(door, value)
+    told = _open(door, value)
     now = _doors(maker().lower())
-    if not now or now[1] != value:
+    if not told and (not now or now[1] != value):       # many ASUS take the limit and never say which one they have
         journal().undo("battery")
         raise Refused("err.nochange")
     return n if door == "asus" or n == 100 else 80
@@ -183,7 +190,12 @@ def _windows_set(n):
 @undoes("battery")
 def _back(d):
     if d["at"] in ("lenovo", "asus", "acer", "dell", "hp"):
-        _open(d["at"], d["old"])
+        told, now = _open(d["at"], d["old"]), _doors(maker().lower())
+        if not told and now and now[1] != d["old"]:
+            raise Refused("err.nochange")
+    elif LINUX and Path(d["at"]).parent.parent == SUPPLY and re.fullmatch(r"charge_(control_)?start_threshold", os.path.basename(d["at"])) and os.path.exists(d["at"]):
+        with contextlib.suppress(OSError):
+            Path(d["at"]).write_text("0")
 
 
 # ------------------------------------------------------------------------------------------------------------------------ what is shown
@@ -192,7 +204,7 @@ def state():
     import sensors
     there, away = machine.battery()
     if not there:
-        return {"there": False}
+        return {"there": False, "laptop": machine.laptop()}
     b = sensors.live().get("battery") or {}
     note, who = load(FILE, {}), maker().lower()
     limit, steps = _linux_get() if LINUX else (note.get("limit"), [80, 100])

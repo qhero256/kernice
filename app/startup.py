@@ -3,6 +3,7 @@
 """What starts with the PC, and turning it off and on the same way each system does."""
 from __future__ import annotations
 
+import html
 import os
 import plistlib
 import re
@@ -10,7 +11,7 @@ import shlex
 from pathlib import Path
 
 import memory
-from core import HOME, MAC, WIN, Refused, action, journal, language, needs_root, ok, put_raw, raw, run, set_file, who
+from core import HOME, MAC, WIN, Refused, action, journal, language, needs_root, ok, raw, read, run, set_file, who
 from tweaks import autostart_off
 
 if WIN:
@@ -30,7 +31,7 @@ def _heavy():
 
 
 def _exe(command):
-    m = re.match(r'\s*"([^"]+)"|\s*(.+?\.exe)\b|\s*(\S+)', command, re.I)
+    m = re.match(r'\s*(?:explorer(?:\.exe)?\s+(?="))?"([^"]+)"|\s*(.+?\.exe)\b|\s*(\S+)', command, re.I)
     return re.split(r"[\\/]", next((x for x in m.groups() if x), ""))[-1] if m else ""
 
 
@@ -52,7 +53,7 @@ def listing():
                     state = win.get(f"{APPROVED.format(hive)}\\StartupFolder", f.name)
                     put(f"{hive}|StartupFolder|{f.name}", f.stem, f.stem + ".exe", not (isinstance(state, bytes) and state[:1] and state[0] & 1), side)
     elif MAC:
-        off = run(["launchctl", "print-disabled", f"gui/{os.getuid()}"], 10)[1]
+        off = {side: run(["launchctl", "print-disabled", where], 10)[1] for side, where in (("user", f"gui/{os.getuid()}"), ("root", "system"))}
         for side, folder in (("user", HOME / "Library/LaunchAgents"), ("user", Path("/Library/LaunchAgents")), ("root", Path("/Library/LaunchDaemons"))):
             for f in sorted(folder.glob("*.plist")):
                 try:
@@ -60,9 +61,13 @@ def listing():
                 except Exception:   # some are not readable or not a plist
                     continue
                 label = str(p.get("Label", f.stem))
-                prog = str(p.get("Program") or (p.get("ProgramArguments") or [""])[0])
+                words = [str(x) for x in p.get("ProgramArguments") or [""]]
+                prog, name = str(p.get("Program") or words[0]), label
+                if prog == "/usr/bin/open" and "-a" in words[:-1]:
+                    prog = words[words.index("-a") + 1]
+                    name = Path(prog).stem
                 if (p.get("RunAtLoad") or p.get("KeepAlive") or p.get("StartInterval")) and re.fullmatch(r"[\w.-]+", label):
-                    put(f"{side}|{label}", label, os.path.basename(prog), not re.search(rf'"{re.escape(label)}" => (true|disabled)', off), side)
+                    put(f"{side}|{label}", name, re.sub(r"\.app$", "", os.path.basename(prog.rstrip("/"))), not re.search(rf'"{re.escape(label)}" => (true|disabled)', off[side]), side)
     else:
         seen, desk = set(), {d.lower() for d in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":") if d}
         for folder in (HOME / ".config/autostart", Path("/etc/xdg/autostart")):
@@ -103,15 +108,19 @@ def _set(side, args):
         autostart_off(key, item["id"], "startup")
     else:
         mine = HOME / ".config/autostart" / item["id"]
-        body = raw(mine) if mine.is_file() else ""
-        if body:
-            journal().add(key, "file", {"at": str(mine), "old": body}, "startup")
-            put_raw(mine, re.sub(r"(?mi)^(Hidden|X-GNOME-Autostart-enabled)\s*=.*\n?", "", body))
+        source = next((f for f in (mine, Path("/etc/xdg/autostart") / item["id"]) if f.is_file()), None)
+        if source:      # that of the whole system can come off too: the copy of the person rules
+            set_file(key, mine, re.sub(r"(?mi)^(Hidden|X-GNOME-Autostart-enabled)\s*=.*\n?", "", raw(source)), "startup")
     return {}
 
 
 def _label(path):
     return re.sub(r"[^\w.-]+", "-", Path(path).stem).strip("-.")[:60] or "app"
+
+
+def _free(name, other):
+    """The same program again is the same entry; another one that is called the same goes with a number."""
+    return next((n for n in (name, *(f"{name}-{i}" for i in range(2, 100))) if not other(n)), name)
 
 
 @action("startup_add", "user")
@@ -123,19 +132,25 @@ def add(_ctx, args):
         raise Refused("err.noapp")
     name = _label(path)
     if WIN:
+        run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
         command = f'"{path}"' if path.lower().endswith(".exe") else f'explorer.exe "{path}"'
-        win.set_reg(f"start:{name}", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", name, command, win.winreg.REG_SZ, "startup")
+        name = _free(name, lambda n: win.get(run_key, n) not in (None, command))
+        win.set_reg(f"start:{name}", run_key, name, command, win.winreg.REG_SZ, "startup")
     elif MAC:
+        at = lambda n: HOME / f"Library/LaunchAgents/net.qhero.start.{n}.plist"     # noqa: E731
+        name = _free(name, lambda n: at(n).exists() and f"<string>{html.escape(path, quote=False)}</string>" not in read(at(n)))
         body = plistlib.dumps({"Label": f"net.qhero.start.{name}", "ProgramArguments": ["/usr/bin/open", "-a", path], "RunAtLoad": True}).decode()
-        set_file(f"start:{name}", HOME / f"Library/LaunchAgents/net.qhero.start.{name}.plist", body, "startup")
+        set_file(f"start:{name}", at(name), body, "startup")
     elif path.endswith(".desktop"):
         body = raw(path)
         if not re.search(r"(?m)^Exec=", body):
             raise Refused("err.noapp")
         set_file(f"start:{name}", HOME / ".config/autostart" / os.path.basename(path), re.sub(r"(?mi)^(Hidden|NoDisplay|X-GNOME-Autostart-enabled)\s*=.*\n?", "", body), "startup")
     elif os.path.isfile(path) and os.access(path, os.X_OK):
-        said = re.sub(r"([\\`$])", r"\\\1", path)
-        set_file(f"start:{name}", HOME / f".config/autostart/{name}.desktop", f"[Desktop Entry]\nType=Application\nName={Path(path).stem}\nExec=\"{said}\"\n", "startup")
+        line = 'Exec="' + re.sub(r"([\\`$])", r"\\\1", path).replace("\\", "\\\\") + '"'        # once for the order and once more for the file, as its rules say
+        at = lambda n: HOME / f".config/autostart/{n}.desktop"      # noqa: E731
+        name = _free(name, lambda n: at(n).exists() and line not in read(at(n)))
+        set_file(f"start:{name}", at(name), "[Desktop Entry]\nType=Application\nName=" + Path(path).stem.replace("\\", "\\\\") + "\n" + line + "\n", "startup")
     else:
         raise Refused("err.noapp")
     return {"name": Path(path).stem}

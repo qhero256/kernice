@@ -15,12 +15,13 @@ bye() { say "$1" "$2"; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
 
 main() {
-  remove=; keep=
+  remove=; keep=; anyway=
   for a in "$@"; do
     case "$a" in
       --remove) remove=1 ;;
       --keep) keep=--keep ;;
-      *) bye "Not known: $a. What there is: --remove, --remove --keep" "No conozco: $a. Lo que hay: --remove, --remove --keep" ;;
+      --anyway) anyway=--anyway ;;      # even if something could not go back to how it was
+      *) bye "Not known: $a. What there is: --remove, with --keep or --anyway" "No conozco: $a. Lo que hay: --remove, con --keep o --anyway" ;;
     esac
   done
   if [ "$(id -u)" = 0 ]; then ask=
@@ -30,7 +31,7 @@ main() {
   fi
   if [ -n "$remove" ]; then
     has kernice || { say "Kernice is not installed." "Kernice no está instalado."; exit 0; }
-    exec kernice uninstall --yes $keep
+    exec kernice uninstall --yes $keep $anyway
   fi
   case "$0" in
     */install.sh|install.sh) here=$(cd "$(dirname "$0")" && pwd) ;;
@@ -56,11 +57,13 @@ place() {
     cd "$1"
     old=$(cd /opt/kernice 2>/dev/null && pwd -P || true)
     if [ -n "$old" ]; then rm -rf "$old/app" "$old/ui"; fi
-    find . -type d | while read -r d; do [ -d "/$d" ] || mkdir -p "/$d" 2>/dev/null || true; done
+    mkdir -p /opt/kernice
+    make() { [ -d "$1" ] || { make "$(dirname "$1")" && mkdir "$1" 2>/dev/null && echo "$1" >> /opt/kernice/made; }; }      # what was not here goes away with Kernice
+    find . -type d | while read -r d; do make "/${d#./}" || true; done
     find . -type f | while read -r f; do
       if cp "$f" "/$f" 2>/dev/null; then chmod "$(stat -c %a "$f")" "/$f"
       else case "$f" in
-        ./usr/share/*) mkdir -p "/usr/local/${f#./usr/}" && rmdir "/usr/local/${f#./usr/}" && cp "$f" "/usr/local/${f#./usr/}" ;;      # a system whose /usr is only read
+        ./usr/share/*) make "$(dirname "/usr/local/${f#./usr/}")" && cp "$f" "/usr/local/${f#./usr/}" ;;      # a system whose /usr is only read
         *) echo "$f" >&2; exit 1 ;;
       esac; fi
     done
@@ -83,8 +86,10 @@ fetched() {
   case "$(uname)" in
     Darwin) end=.pkg ;;
     Linux)
-      if has apt-get && has dpkg; then end=_all.deb
-      elif [ -e /run/ostree-booted ]; then end=-linux.tar.gz
+      like=$([ -r /etc/os-release ] && . /etc/os-release; echo " ${ID:-} ${ID_LIKE:-} ")      # an apt-get can also be in a Fedora, as one more program
+      case "$like" in *" fedora "*|*" rhel "*|*suse*) deb= ;; *) deb=1 ;; esac
+      if [ -e /run/ostree-booted ]; then end=-linux.tar.gz
+      elif [ -n "$deb" ] && has apt-get && has dpkg; then end=_all.deb
       elif has dnf || has zypper; then end=.noarch.rpm
       else end=-linux.tar.gz; fi ;;
     *) bye "Kernice is for Windows, Linux and macOS." "Kernice es para Windows, Linux y macOS." ;;
@@ -101,12 +106,32 @@ fetched() {
   if has sha256sum; then is=$(sha256sum "$tmp/$name"); else is=$(shasum -a 256 "$tmp/$name"); fi
   [ "${is%% *}" = "$want" ] || bye "What was downloaded is not whole. Nothing was installed: run this again." "Lo descargado no llegó entero. No se instaló nada: vuelve a ejecutar esto."
   [ "$end" = -linux.tar.gz ] || say "Installing. It may ask for your password." "Instalando. Puede pedirte tu contraseña."
+  few=       # without a screen, what asks for permission in a window is not needed
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || [ -d /usr/share/xsessions ] || [ -d /usr/share/wayland-sessions ] || few=1
+  seen > "$tmp/before"; folders > "$tmp/etc"
   case "$end" in
     .pkg) $ask installer -pkg "$tmp/$name" -target / >&2 ;;
-    _all.deb) $ask apt-get install -y "$tmp/$name" >&2 || { $ask apt-get update >&2; $ask apt-get install -y "$tmp/$name" >&2; } ;;      # a list of programs that is old asks for what is not there any more
-    .noarch.rpm) if has dnf; then $ask dnf install -y "$tmp/$name" >&2; else $ask zypper --non-interactive install --allow-unsigned-rpm "$tmp/$name" >&2; fi ;;
+    _all.deb) put="$ask apt-get install -y --reinstall ${few:+--no-install-recommends}"; $put "$tmp/$name" >&2 || { $ask apt-get update >&2; $put "$tmp/$name" >&2; } ;;      # a list of programs that is old asks for what is not there any more
+    .noarch.rpm) if has dnf; then
+        what=install; ! rpm -q "$(rpm -qp "$tmp/$name" 2>/dev/null)" >/dev/null 2>&1 || what=reinstall      # the same one again: something of it got broken
+        $ask dnf $what -y ${few:+--setopt=install_weak_deps=False} "$tmp/$name" >&2
+      else $ask zypper --non-interactive install --force ${few:+--no-recommends} --allow-unsigned-rpm "$tmp/$name" >&2; fi ;;
     *) tar -xzf "$tmp/$name" -C "$tmp"; place "$tmp/${name%-linux.tar.gz}/tree"; return ;;
   esac || bye "Kernice could not be installed." "No se pudo instalar Kernice."
+  seen > "$tmp/after"
+  folders | LC_ALL=C comm -13 "$tmp/etc" - > "$tmp/made"
+  [ ! -s "$tmp/made" ] || $ask sh -c 'cat "$1" >> /opt/kernice/made' sh "$tmp/made" || true
+  LC_ALL=C comm -13 "$tmp/before" "$tmp/after" | grep -vx kernice > "$tmp/came" || return 0
+  $ask sh -c 'cat "$1" >> /opt/kernice/came' sh "$tmp/came" || true       # what came with it goes away with it
+}
+
+folders() { find /etc -maxdepth 2 -type d 2>/dev/null | LC_ALL=C sort; }      # some packages leave theirs behind, empty
+
+seen() {      # the packages of this Linux
+  case "$end" in
+    _all.deb) dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' | sed -n 's/^i. //p' ;;
+    .noarch.rpm) rpm -qa --qf '%{NAME}\n' ;;
+  esac | LC_ALL=C sort -u
 }
 
 main "$@"

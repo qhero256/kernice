@@ -2,7 +2,7 @@
 name: tests
 on:
   push:
-    branches: [main]
+    branches: [main, try]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -19,6 +19,16 @@ jobs:
         with: { persist-credentials: false }
       - run: pipx run ruff check app tests
       - run: for f in ui/*.js; do node --check "$f" || exit 1; done
+  pages:      # the whole window in a real browser, everything pressed, with invented answers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: python3 -m venv ~/pw && ~/pw/bin/pip install -q playwright==1.66.1
+      - run: KERNICE_CHROME=/usr/bin/google-chrome ~/pw/bin/python tests/pages.py
+      - name: The other ten languages, to see that everything fits and is found
+        run: KERNICE_CHROME=/usr/bin/google-chrome ~/pw/bin/python tests/pages.py --lang pt,fr,it,de,ru,ar,hi,ja,ko,zh --world full,trouble --os windows --only look,around
   tests:
     strategy:
       fail-fast: false
@@ -45,3 +55,5 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends bubblewrap slirp4netns xvfb x11-utils xdotool dbus libglib2.0-bin
       - run: PYTHON=python sh tests/run.sh
+      - if: runner.os != 'Windows'      # what the administrator moves belongs to who it belonged to
+        run: cd tests && sudo env "PATH=$PATH" python -B -m unittest test_reach.Moving test_reach.Stuck

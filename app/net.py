@@ -20,7 +20,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from core import LINUX, MAC, USER, WIN, Refused, action, checks, journal, load, needs_root, ok, psj, read, run, save, tool, undoes
+from core import LINUX, MAC, USER, WIN, Refused, action, checks, journal, load, needs_root, ok, ps, psj, read, run, save, tool, undoes
 
 if WIN:
     import win
@@ -86,6 +86,19 @@ def touch(host, port, timeout=1.5):
     return (time.perf_counter() - t) * 1000
 
 
+def _echoes(text):
+    """The ms of each answer of the ping of Windows, in any language: «time=12ms TTL=117», «время<1мс TTL=117». What it adds up at the end is
+    not an answer, and with one ping at a time it would hide the ones that were lost."""
+    out = []
+    for line in text.splitlines():
+        n = re.findall(r"[=<]\s?(\d+(?:[.,]\d+)?)", line)
+        if "TTL" in line and len(n) > 1:
+            out.append(float(n[-2].replace(",", ".")))
+        elif len(n) == 1 and re.search(r"\d\s?[^\W\d_]{1,3}\s*$", line):       # with the new addresses there is no TTL
+            out.append(float(n[0].replace(",", ".")))
+    return out
+
+
 def ping(host, times=3, wait=1):
     """The same, for what has no door open (a router): (ms, lost of every 100)."""
     if WIN:
@@ -93,7 +106,7 @@ def ping(host, times=3, wait=1):
             out = "\n".join(pool.map(lambda _: run(["ping", "-n", "1", "-w", str(wait * 1000), host], wait + 5)[1], range(times)))
     else:
         out = run(["ping", "-c", str(times), "-i", "0.25", "-W" if LINUX else "-t", str(wait if LINUX else times + 1), host], times * wait + 5)[1]
-    got = [float(x.replace(",", ".")) for x in re.findall(r"[=<]\s?(\d+(?:[.,]\d+)?)\s?ms", out)[:times]]
+    got = (_echoes(out) if WIN else [float(x.replace(",", ".")) for x in re.findall(r"[=<]\s?(\d+(?:[.,]\d+)?)\s?ms", out)])[:times]
     return (round(statistics.median(got), 1) if got else None), round(100 * (times - len(got)) / times)
 
 
@@ -218,33 +231,38 @@ def _page():
 
 # --------------------------------------------------------------------------------------------------------------------------- the speed
 HOST = "speed.cloudflare.com"
+FROM = ((HOST, "/__down?bytes=50000000"), ("proof.ovh.net", "/files/100Mb.dat"))      # whoever does not want to give more leaves its place to the next one
 
 
 def _down(until, count, stop):
-    ctx = ssl.create_default_context()
+    ctx, n = ssl.create_default_context(), 0
     while time.perf_counter() < until and not stop.is_set():
+        host, what = FROM[n % len(FROM)]
+        c = http.client.HTTPSConnection(host, timeout=8, context=ctx)
         try:
-            c = http.client.HTTPSConnection(HOST, timeout=8, context=ctx)
-            c.request("GET", "/__down?bytes=50000000", headers={"User-Agent": "Mozilla/5.0"})
+            c.request("GET", what, headers={"User-Agent": "Mozilla/5.0"})
             r = c.getresponse()
             if r.status != 200:
-                time.sleep(0.5)
+                n += 1
+                time.sleep(0.1)
                 continue
             while time.perf_counter() < until and not stop.is_set():
-                n = len(r.read(65536))
-                if not n:
+                got = len(r.read(65536))
+                if not got:
                     break
-                count.append((time.perf_counter(), n))
-            c.close()
+                count.append((time.perf_counter(), got))
         except (OSError, http.client.HTTPException):
+            n += 1
             time.sleep(0.2)
+        finally:
+            c.close()
 
 
 def _up(until, count, stop):
     ctx, piece = ssl.create_default_context(), os.urandom(65536)
     while time.perf_counter() < until and not stop.is_set():
+        c = http.client.HTTPSConnection(HOST, timeout=8, context=ctx)
         try:
-            c = http.client.HTTPSConnection(HOST, timeout=8, context=ctx)
             c.putrequest("POST", "/__up")
             c.putheader("Content-Length", str(20000000))
             c.putheader("Content-Type", "application/octet-stream")
@@ -255,9 +273,10 @@ def _up(until, count, stop):
                     break
                 c.send(piece)
                 count.append((time.perf_counter(), 65536))
-            c.close()
         except (OSError, http.client.HTTPException):
             time.sleep(0.2)
+        finally:
+            c.close()
 
 
 def _flow(work, seconds, ctx, a, b, lines=6):
@@ -299,9 +318,9 @@ def speed(ctx, _args):
     ctx.say("nt.up")
     up, busy2 = _flow(_up, 8, ctx, 0.54, 1, 4)
     if not down:
-        raise Refused("err.nonet")
+        raise Refused("err.nospeed")
     busy = max(x for x in (busy1, busy2, calm["ms"]) if x is not None)
-    row = {"t": int(time.time()), "down": down, "up": up, "ms": calm["ms"], "jitter": calm["jitter"], "lost": calm["lost"], "busy": busy, "wifi": bool(here().get("wifi"))}
+    row = {"t": int(time.time()), "down": down, "up": up or None, "ms": calm["ms"], "jitter": calm["jitter"], "lost": calm["lost"], "busy": busy, "wifi": bool(here().get("wifi"))}
     save(HISTORY, [*load(HISTORY, []), row][-100:])
     return dict(row, good=good_for(row))
 
@@ -309,9 +328,10 @@ def speed(ctx, _args):
 def good_for(r):
     """What this is enough for: what people want to know, instead of a number."""
     m = 1e6
-    late = r["busy"] - r["ms"]
-    return {"calls": r["down"] > 3 * m and r["up"] > 2 * m and r["jitter"] < 30, "hd": r["down"] > 6 * m, "uhd": r["down"] > 25 * m, "games": r["ms"] < 60 and r["jitter"] < 15 and r["lost"] < 3,
-            "busy": late < 60, "work": r["up"] > 10 * m}
+    late, up = r["busy"] - r["ms"], r["up"] or 0
+    out = {"calls": r["down"] > 3 * m and up > 2 * m and r["jitter"] < 30, "hd": r["down"] > 6 * m, "uhd": r["down"] > 25 * m, "games": r["ms"] < 60 and r["jitter"] < 15 and r["lost"] < 3,
+            "busy": late < 60, "work": up > 10 * m}
+    return out if up else {k: v for k, v in out.items() if k not in ("calls", "work")}      # the upload could not be measured: nothing is said of what needs it
 
 
 def state():
@@ -336,13 +356,37 @@ def _nm_get(uuid, field):
     return run(["nmcli", "-g", field, "connection", "show", "uuid", uuid], 10)[1].strip().replace("\\", "")
 
 
+CARD = r"HKLM\SYSTEM\CurrentControlSet\Services\{}\Parameters\Interfaces\{}"
+
+
+def _guid(at):
+    """The name of a network card of Windows that does not change: its number does, from one start to another."""
+    got = psj("[pscustomobject]@{g=[string](Get-NetAdapter -InterfaceIndex $env:K_I).InterfaceGuid}", 30, K_I=str(at["dev"]))
+    guid = str(got[0].get("g") or "") if got else ""
+    return guid if re.fullmatch(r"\{[0-9A-Fa-f-]{36}\}", guid) else ""
+
+
+def _chosen(at, now):
+    """Somebody chose these name servers: they may be what keeps a child away from some pages, or a filter of the house. They are not ours to change."""
+    if any(private(s) and s != at.get("gate") for s in now):
+        return True
+    if WIN:
+        guid = _guid(at)
+        return not guid or any(win.get(CARD.format(kind, guid), "NameServer") for kind in ("Tcpip", "Tcpip6"))
+    if MAC:
+        return bool(at.get("name")) and bool(re.search(r"^[0-9a-fA-F.:]+$", run(["networksetup", "-getdnsservers", at["name"]], 10)[1], re.M))
+    uuid = _nm(at)
+    return bool(uuid) and (any(_nm_get(uuid, f"{ip}.dns") for ip in ("ipv4", "ipv6")) or _nm_get(uuid, "ipv4.ignore-auto-dns") == "yes")
+
+
 def _set_dns(at, servers):
     """Changes the name servers of this connection only. False if this PC has no way we know."""
     if WIN:
-        old = psj("$p='HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces\\'+(Get-NetAdapter -InterfaceIndex $env:K_I).InterfaceGuid; [pscustomobject]@{s=(Get-ItemProperty $p).NameServer}", 30, K_I=str(at["dev"]))
-        journal().add("nt.dns", "dns", {"at": str(at["dev"]), "old": re.findall(r"[\d.]+", (old[0].get("s") if old else "") or "")}, "net")
-        psj("Set-DnsClientServerAddress -InterfaceIndex $env:K_I -ServerAddresses ($env:K_S -split ','); Clear-DnsClientCache", 30, K_I=str(at["dev"]), K_S=",".join(servers))
-        return True
+        guid = _guid(at)
+        if not guid:
+            return False
+        journal().add("nt.dns", "dns", {"at": guid, "old": re.findall(r"\d+(?:\.\d+){3}", str(win.get(CARD.format("Tcpip", guid), "NameServer", "") or ""))}, "net")
+        return not ps("Set-DnsClientServerAddress -InterfaceIndex $env:K_I -ServerAddresses ($env:K_S -split ',') -ErrorAction Stop; Clear-DnsClientCache; exit 0", 30, K_I=str(at["dev"]), K_S=",".join(servers))[0]
     if MAC:
         if not at.get("name"):
             return False
@@ -359,10 +403,21 @@ def _set_dns(at, servers):
 @undoes("dns")
 def _undns(d):
     if WIN:
-        script = "Set-DnsClientServerAddress -InterfaceIndex $env:K_I " + ("-ServerAddresses ($env:K_S -split ',')" if d["old"] else "-ResetServerAddresses")
-        psj(script + "; Clear-DnsClientCache", 30, K_I=d["at"], K_S=",".join(d["old"]))
+        six = re.split(r"[\s,]+", str(win.get(CARD.format("Tcpip6", d["at"]), "NameServer", "") or "").strip()) if not d["old"] else []       # the reset takes these away too, and they were not ours
+        to = "-ServerAddresses ($env:K_S -split ',')" if d["old"] else "-ResetServerAddresses"
+        code, text = ps(f"$i=(Get-NetAdapter -IncludeHidden | Where-Object InterfaceGuid -eq $env:K_G).ifIndex; if(-not $i){{exit 7}}; Set-DnsClientServerAddress -InterfaceIndex $i {to} -ErrorAction Stop; "
+                        "if($env:K_6){Set-DnsClientServerAddress -InterfaceIndex $i -ServerAddresses ($env:K_6 -split ',') -ErrorAction Stop}; Clear-DnsClientCache; exit 0", 40, K_G=d["at"], K_S=",".join(d["old"]), K_6=",".join(x for x in six if x))
+        if code == 7:       # a card that is not plugged in now: it is left written for when it comes back
+            if win.get(CARD.format("Tcpip", d["at"]), "NameServer") is not None:
+                win.put(CARD.format("Tcpip", d["at"]), "NameServer", ",".join(d["old"]), win.SZ)
+        elif code:
+            raise OSError(text[-160:])
     elif MAC:
-        run(["networksetup", "-setdnsservers", d["at"], *(d["old"] or ["empty"])], 20)
+        def now():
+            return re.findall(r"^[0-9a-fA-F.:]+$", run(["networksetup", "-getdnsservers", d["at"]], 10)[1], re.M)
+        code, text = run(["networksetup", "-setdnsservers", d["at"], *(d["old"] or ["empty"])], 20)
+        if now() != d["old"] and re.search(rf"^\*?{re.escape(d['at'])}$", run(["networksetup", "-listallnetworkservices"], 10)[1], re.M):      # a network that is not there any more has nothing to put back
+            raise OSError(text.strip()[-160:] or f"networksetup {code}")
     else:
         if run(["nmcli", "connection", "show", "uuid", d["at"]], 10)[0]:
             return      # that network is no longer known: nothing to put back
@@ -375,10 +430,13 @@ def _wifi_awake(at):
     """The wifi stops sleeping between packets: the answer stops jumping. Costs some battery, so not in one that runs on it."""
     if LINUX:
         uuid = _nm(at)
-        if not uuid or "on" not in run(["iw", "dev", at["dev"], "get", "power_save"], 5)[1].split(":")[-1]:
+        if not uuid or not re.search(r"Power save:\s*on\b", run(["iw", "dev", at["dev"], "get", "power_save"], 5)[1], re.I):
             return False
-        journal().add("nt.wifi", "nmset", {"at": f"{uuid}|802-11-wireless.powersave", "uuid": uuid, "dev": at["dev"], "field": "802-11-wireless.powersave", "old": _nm_get(uuid, "802-11-wireless.powersave") or "0"}, "net")
-        return ok(["nmcli", "connection", "modify", "uuid", uuid, "802-11-wireless.powersave", "2"], 20) and ok(["iw", "dev", at["dev"], "set", "power_save", "off"], 10)
+        rid = journal().add("nt.wifi", "nmset", {"at": f"{uuid}|802-11-wireless.powersave", "uuid": uuid, "dev": at["dev"], "field": "802-11-wireless.powersave", "old": _nm_get(uuid, "802-11-wireless.powersave") or "0"}, "net")
+        good = ok(["nmcli", "connection", "modify", "uuid", uuid, "802-11-wireless.powersave", "2"], 20) and ok(["iw", "dev", at["dev"], "set", "power_save", "off"], 10)
+        if not good and rid:
+            journal().undo(ids=[rid])
+        return good
     if WIN:
         plan = re.search(r"[0-9a-f-]{36}", run(["powercfg", "/getactivescheme"], 10)[1])
         text = run(["powercfg", "/q", "SCHEME_CURRENT", "19cbb8fa-5279-450e-9fac-8a3d5fedd0c1", "12bbebe6-58d6-4636-95bb-3217ef867c1a"], 15)[1]
@@ -386,15 +444,20 @@ def _wifi_awake(at):
         if not plan or len(now) < 2 or int(now[0], 16) == 0:
             return False
         head = ["powercfg", "/setacvalueindex", plan[0], "19cbb8fa-5279-450e-9fac-8a3d5fedd0c1", "12bbebe6-58d6-4636-95bb-3217ef867c1a"]
-        journal().add("nt.wifi", "cmd", {"at": "wifi-power", "back": [*head, str(int(now[0], 16))]}, "net")
-        return ok([*head, "0"], 15) and ok(["powercfg", "/setactive", plan[0]], 15)
+        rid = journal().add("nt.wifi", "many", {"at": "wifi-power", "back": [[*head, str(int(now[0], 16))], ["powercfg", "/setactive", "SCHEME_CURRENT"]], "may_fail": True}, "net")
+        good = ok([*head, "0"], 15) and ok(["powercfg", "/setactive", plan[0]], 15)
+        if not good and rid:
+            journal().undo(ids=[rid])
+        return good
     return False
 
 
 @undoes("nmset")
 def _unset(d):
     if ok(["nmcli", "connection", "show", "uuid", d["uuid"]], 10):
-        run(["nmcli", "connection", "modify", "uuid", d["uuid"], d["field"], d["old"]], 20)
+        code, text = run(["nmcli", "connection", "modify", "uuid", d["uuid"], d["field"], d["old"]], 20)
+        if code:
+            raise OSError(text.strip()[-160:] or "nmcli")
         run(["nmcli", "device", "reapply", d["dev"]], 30)
 
 
@@ -437,6 +500,8 @@ def _try_dns(at, _args):
     now = [s for s in at.get("dns", []) if s]
     if not now or _managed() or any(s in ips for s in now for ips in DNS.values()):
         return None      # it already has one of the fast ones, or it is not ours to choose
+    if _chosen(at, now):
+        return None
     old = names_time(now[0])
     with ThreadPoolExecutor(3) as pool:
         new = dict(zip(DNS, pool.map(lambda n: names_time(DNS[n][0]), DNS)))
@@ -469,7 +534,7 @@ def _managed():
 def _steady(at):
     """How much the answer of the router jumps: with nothing in between it is the wifi and nobody else."""
     if WIN:
-        rows = re.findall(r"[=<]\s?(\d+)\s?ms", run(["ping", "-n", "20", "-w", "1000", at["gate"]], 40)[1])[:20]
+        rows = _echoes(run(["ping", "-n", "20", "-w", "1000", at["gate"]], 40)[1])[:20]
     else:
         rows = re.findall(r"time=([\d.]+)", run(["ping", "-c", "20", "-i", "0.2", at["gate"]], 30)[1])
     rows = [float(x) for x in rows]

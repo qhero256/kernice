@@ -23,6 +23,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import core
 from core import LINUX, MAC, STATE, SYS32, WIN, WINDIR, Refused, action, journal, many, ps, psj, read, run, tool, undoes
 
 GUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -262,6 +263,25 @@ def _from_catalog(guid, hwid, folder):
 
 
 def _install_windows(ctx, items):
+    with core.lock("drivers"):
+        core.save(STATE / "drivers.json", {"was": _infs()})       # if the light goes out in the middle, `halfway` knows what is new
+        try:
+            return _put_in(ctx, items)
+        finally:
+            (STATE / "drivers.json").unlink()
+
+
+def halfway():
+    """The light went out while a driver was going in: what is new since then is written down now, so that it can also go back."""
+    with core.lock("drivers", 0):
+        was, now = core.load(STATE / "drivers.json", {}).get("was"), _infs()
+        new = {n: h for n, h in now.items() if was.get(n) != h} if was is not None else {}
+        if new:
+            journal().add("dr.done", "driver", {"at": ",".join(new), "new": new}, "drivers")
+        (STATE / "drivers.json").unlink()
+
+
+def _put_in(ctx, items):
     import win
     ctx.say("boost.point")
     win.restore_point()
@@ -275,6 +295,7 @@ def _install_windows(ctx, items):
         new = {n: h for n, h in now.items() if infs.get(n) != h}
         if new:
             journal().add(key, "driver", {"at": ",".join(new), "new": new}, "drivers")
+            core.save(STATE / "drivers.json", {"was": now})
         infs = now
         run(["pnputil", "/scan-devices"], 60)
         time.sleep(4)
@@ -294,8 +315,10 @@ def _install_windows(ctx, items):
         try:
             if not GUID.fullmatch(guid):
                 raise Refused("err.nodriver")
-            again |= _from_catalog(guid, hwid, folder)
-            note("dr.done")
+            try:
+                again |= _from_catalog(guid, hwid, folder)
+            finally:
+                note("dr.done")     # also if it fails halfway: some of it may be in already, and what is not written down cannot go back
             done.append(i["id"])
         except Refused as e:
             failed.append({"id": i["id"], "key": e.key, "a": e.args_})
@@ -401,10 +424,9 @@ def _install_linux(ctx, items):
             continue
         want = [p]
         m = re.match(r"nvidia-driver-(\d+(?:-server)?(?:-open)?)$", p)
-        flavour = re.sub(r"^[\d.]+-\d+-", "", platform.release())
-        ready = next((x for x in (f"linux-modules-nvidia-{m[1]}-{flavour}", f"linux-modules-nvidia-{m[1]}-{flavour}-hwe-{_release()}") if _exists(x)), None) if m else None
+        ready = _ready(m[1]) if m else []
         if ready:
-            want.append(ready)       # made and signed by the distribution: nothing to compile
+            want += ready       # made and signed by the distribution: nothing to compile
         elif "enabled" in run(["mokutil", "--sb-state"], 10)[1] and (m or "dkms" in p):
             failed.append({"id": p, "key": "err.secureboot", "a": {}})
             continue
@@ -427,6 +449,17 @@ def _install_linux(ctx, items):
         else:
             done.append(p)
     return {"done": done, "failed": failed, "restart": bool(done)}
+
+
+def _ready(version):
+    """The driver of NVIDIA already made for the kernel that is running, and the package that brings it for the next ones. One for another kernel is a black screen."""
+    kernel = platform.release()
+    mine = f"linux-modules-nvidia-{version}-{kernel}"
+    if not _exists(mine):
+        return []
+    flavour, r = re.sub(r"^[\d.]+-\d+-", "", kernel), _release()
+    tail = next((x for x in (f"{flavour}-hwe-{r}", f"{flavour}-{r}", flavour) if _has(f"linux-image-{x}")), flavour)
+    return [mine, *(x for x in (f"linux-modules-nvidia-{version}-{tail}",) if _exists(x))]
 
 
 def _release():

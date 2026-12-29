@@ -65,7 +65,7 @@ PAGES.lan = (main) => {
     const one = (r, away) => {
       const about = [r.what && t(`ln.is.${r.what}`) + (r.maybe ? "?" : ""), r.maker, r.model, r.ip, r.hidden && t("ln.hidden"), away && r.last && t("ln.last", { name: day(r.last, true) })].filter(Boolean).join(" · ");
       const baptize = async () => {
-        const i = h("input", { type: "text", class: "field", style: "width:100%", value: r.said || "", maxlength: "60", placeholder: t("ln.example") });
+        const i = h("input", { type: "text", class: "field", style: "width:100%", value: r.said || "", maxlength: "60", "aria-label": t("ln.name"), placeholder: t("ln.example") });
         if (await ask({ title: t("ln.name"), body: [`${named(r)} · ${r.ip || r.mac}`, i], yes: t("ui.ok") })) { await job("lan_name", { net: d.net, mac: r.mac, name: i.value }, { quiet: true }); r.said = i.value.trim(); r.new = false; place.replaceChildren(...[show(d)].flat(2).filter(Boolean)); }
       };
       return h("div", { class: "row" }, icon(FACES[r.what] || "net"), h("span", { class: "grow" }, h("b", { text: named(r) }), h("span", { text: about })), r.me ? tag(t("ln.me"), "ice") : r.gate ? tag(t("ln.gate"), "ice") : r.new ? tag(t("ln.new"), "warn") : null, r.me ? null : btn(t(r.new ? "ln.known" : "ln.rename"), baptize, "small"));
@@ -109,13 +109,13 @@ PAGES.guard = (main) => {
     const fix = async (ids) => {
       const r = await job("guard_fix", { ids });
       await look();
-      place.prepend(note(t("repair.done", { n: (r.done || ids).length }), "good"), failures(r.failed || [], (f) => t(`sh.${f.id}`)) || "");
+      place.prepend(...repaired((r.done || ids).length, r.failed, (f) => t(`sh.${f.id}`, (d.rows.find((r) => r.id === f.id) || {}).a)));
     };
     const todo = d.rows.filter((r) => r.level !== "good"), fine = d.rows.filter((r) => r.level === "good"), sure = todo.filter((r) => r.fix && r.level !== "info").map((r) => r.id).filter((x) => x !== "decoy");
     const act = (r) => r.id === "decoy" || r.id === "decoys" ? btn(t(r.id === "decoy" ? "sh.decoy.ok" : "sh.put"), async () => { if (r.id === "decoy") await job("guard_decoys", { on: false }); await job("guard_decoys", { on: true }); look(); }, "small act") : r.fix ? btn(t(r.id === "noengine" ? "sh.install" : "sh.fix"), () => fix([r.id]), "small act") : null;
     return [note(t(`sh.level.${d.level}`), LEVELS[d.level]), todo.length ? card(sure.length > 1 ? h("div", { class: "go" }, btn(t("sh.fixall", { n: sure.length }), () => fix(sure), "main act"), h("p", { class: "dim", text: t("sh.fixall.s") })) : null, rows(todo.map((r) => line(t(`sh.${r.id}`, r.a), t(`sh.${r.id}.why`, r.a), tag(t(`sh.t.${r.level}`), LEVELS[r.level]), act(r))))) : null,
       d.odd.length ? card(h("h2", { text: t("sh.odd") }), h("p", { class: "dim", text: t("sh.odd.s") }), rows(d.odd.map((x) => line(x.name, [t("sh.odd.why", { name: x.why.map((y) => t(`sh.y.${y}`)).join(" · ") }), h("span", { class: "dim", style: "overflow-wrap:anywhere", text: x.exe || x.cmd || "" })], tag(t(x.points >= 3 ? "sh.t.bad" : "sh.t.warn"), x.points >= 3 ? "bad" : "warn"),
-        btn(t("sh.stop"), async () => { if (!await ask({ title: t("sh.stop.ask", { name: x.name }), body: t("sh.stop.s"), yes: t("sh.stop") })) return; await job("guard_stop", { ids: [x.id] }); look(); }, "small act danger"))))) : null,
+        btn(t("sh.stop"), async () => { if (!await ask({ title: t("sh.stop.ask", { name: x.name }), body: t("sh.stop.s"), yes: t("sh.stop") })) return; const r = await job("guard_stop", { ids: [x.id] }); await look(); place.prepend(failures(r.failed, (f) => f.id) || ""); }, "small act danger"))))) : null,
       d.doors.length ? h("details", { class: "card" }, h("summary", { text: t("sh.doors", { n: d.doors.length }) }), h("p", { class: "dim", text: t("sh.doors.s") }), rows(d.doors.map((x) => line(t(`sh.d.${x.what}`), x.by || "", h("span", { class: "dim num", text: String(x.port) }))))) : null,
       fine.length ? h("details", { class: "card" }, h("summary", { text: t("sh.fine", { n: fine.length }) }), rows(fine.map((r) => line(t(`sh.${r.id}`, r.a), "", tag(t("sh.t.good"), "good"))))) : null];
   });
@@ -123,7 +123,8 @@ PAGES.guard = (main) => {
     if (how === "before" && !await ask({ title: t("of.virus"), body: t("of.virus.s"), yes: t("of.virus.go") })) return;
     const seen = h("ul"), r = await job("guard_scan", { how, path }, { slow: true, on: (e) => { if (e.k === "sh.found") { seen.append(h("li", { text: t(e.k, e.a) })); out.replaceChildren(card(seen)); } } });
     if (r.restart) return;
-    out.replaceChildren(note(t(r.found ? r.clean ? "sh.cleaned" : "sh.left" : "sh.none", { n: r.found }), r.found && !r.clean ? "bad" : "good"), seen.childElementCount ? card(seen) : "");
+    out.replaceChildren(note(t(r.found ? r.clean ? "sh.cleaned" : "sh.left" : "sh.none", { n: r.found }), r.found && !r.clean ? "bad" : r.blind?.length ? "warn" : "good"), seen.childElementCount ? card(seen) : "",
+      r.blind?.length ? card(rows([line(t("sh.blind"), [t("sh.blind.why"), h("span", { class: "dim", style: "overflow-wrap:anywhere", text: r.blind.join(" · ") })], btn(t("sh.fix"), async () => { const x = await job("guard_fix", { ids: ["blind"] }); out.replaceChildren(...repaired(x.done.length, x.failed, () => t("sh.blind"))); }, "small act"))])) : "");
   };
   main.append(head("guard", btn(t("repair.look"), look)), card(h("h2", { text: t("sh.scan") }), h("p", { class: "dim", text: t("sh.scan.s") }), h("div", { class: "bar" }, btn(t("sh.quick"), () => seek("quick"), "main act"), btn(t("sh.path"), async () => { const [path] = await pickPath("folder"); if (path) await seek("path", path); }, "act"), btn(t("sh.full"), () => seek("full"), "act"), ME.os === "windows" ? btn(t("sh.before"), () => seek("before"), "act") : null), out), place);
   look();
@@ -135,7 +136,7 @@ PAGES.box = (main) => {
     const burn = async () => { await job("box_burn", { id: r.id }, { quiet: true }); out.replaceChildren(note(t("bx.burnt"), "good")); };
     if (r.machine) return out.replaceChildren(note(t("bx.machine"), "good"));
     const pick = boxes(r.left, (x) => ({ name: x.name, sub: [size(x.size), x.stay && t("bx.stay"), x.program && t("bx.program")].filter(Boolean).join(" · "), on: false, tag: x.stay || x.program ? tag(t("sh.t.warn"), "warn") : null }));
-    out.replaceChildren(card(h("h2", { text: t("bx.over") }), h("ul", { class: "signs" }, r.many && h("li", { class: "bad", text: t("bx.many") }), r.keys && h("li", { class: "bad", text: t("bx.keys") }), r.full && h("li", { class: "warn", text: t("bx.full") }), r.left.some((x) => x.stay) && h("li", { class: "bad", text: t("bx.wanted") }), h("li", { text: t("bx.took", { name: long(r.took), n: r.left.length }) })),
+    out.replaceChildren(card(h("h2", { text: t("bx.over") }), h("ul", { class: "signs" }, r.many && h("li", { class: "bad", text: t("bx.many") }), r.keys && h("li", { class: "bad", text: t("bx.keys") }), r.full && h("li", { class: "warn", text: t("bx.full") }), r.code && r.took < 4 && !r.full && h("li", { class: "warn", text: t("bx.died") }), r.left.some((x) => x.stay) && h("li", { class: "bad", text: t("bx.wanted") }), h("li", { text: t("bx.took", { name: long(r.took), n: r.left.length }) })),
       r.left.length ? h("details", { open: r.left.length < 12 }, h("summary", { text: t("bx.left", { n: r.left.length }) }), pick, h("div", { class: "bar", style: "margin-top:12px" }, btn(t("bx.keep"), async () => { const names = pick.chosen().map((x) => x.name); if (!names.length) return toast(t("err.nothing"), true); const k = await job("box_keep", { id: r.id, names }); toast(t("bx.kept", { n: k.done.length })); }, "small act"))) : null,
       r.said ? h("details", {}, h("summary", { text: t("bx.said") }), h("pre", { text: r.said })) : null, h("div", { class: "bar" }, btn(t("bx.burn"), burn, "main act"), btn(t("bx.again"), () => look(path), "small act"))));
   };
@@ -143,7 +144,7 @@ PAGES.box = (main) => {
     const d = await job("box_look", { path }, { quiet: true }), net = h("input", { type: "checkbox" }), can = d.can;
     const run = async () => done(path, await job("box_run", { path, net: net.checked }, { slow: true, free: true }));
     out.replaceChildren(card(h("h2", { style: "overflow-wrap:anywhere", text: d.name }), h("p", { class: "dim", text: `${t(`bx.k.${d.kind}`)} · ${size(d.size)}` }), h("ul", { class: "signs" }, d.liar && h("li", { class: "bad", text: t("bx.liar") }), d.signed ? h("li", { class: "good", text: t("bx.signed", { name: d.signed }) }) : d.signed === "" ? h("li", { class: "warn", text: t("bx.unsigned") }) : null),
-      can ? [d.wall.how === "machine" || d.wall.net !== false ? h("label", { class: "row" }, net, h("span", { class: "grow" }, h("b", { text: t("bx.net") }), h("span", { text: t("bx.net.s") }))) : null, h("div", { class: "bar" }, btn(t("bx.go"), run, "main big act"), btn(t("bx.scan"), async () => { const r = await job("guard_scan", { how: "path", path }); toast(t(r.found ? "sh.left" : "sh.none", { n: r.found }), !!r.found); }, "act"))] : note(t("err.boxkind"), "warn")));
+      can ? [d.wall.how === "machine" || d.wall.net !== false ? h("label", { class: "row" }, net, h("span", { class: "grow" }, h("b", { text: t("bx.net") }), h("span", { text: t("bx.net.s") }))) : null, h("div", { class: "bar" }, btn(t("bx.go"), run, "main big act"), btn(t("bx.scan"), async () => { const r = await job("guard_scan", { how: "path", path }); toast(t(r.found ? "sh.left" : "sh.none", { n: r.found }), !!r.found); }, "act"))] : note(t(d.why || "err.boxkind"), "warn")));
   };
   const load = () => fill(place, () => api("box"), (d) => [card(h("div", { class: "go" }, btn(t("bx.pick"), async () => { const [path] = await pickPath("file"); if (path) await look(path); }, "main big"), h("p", { class: "dim", text: t("bx.pick.s") }))),
     d.need && (d.need !== "machine" || d.how !== "machine") ? card(h("div", { class: "go" }, h("div", { class: "grow" }, h("h2", { text: t(`bx.need.${d.need}`) }), h("p", { class: "dim", text: t(`bx.need.${d.need}.s`) })), btn(t("bx.ready"), async () => { const r = await job("box_on"); load(); if (r.restart) place.prepend(restartNote()); }, "act"))) : null,

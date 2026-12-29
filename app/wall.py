@@ -39,17 +39,21 @@ def _closed():
     return out
 
 
-def _windows():
-    shut, rows, seen = _closed(), [], set()
+def _doorways():
+    """What the start menu opens: [(name, program)]"""
     script = """$s=New-Object -ComObject WScript.Shell; Get-ChildItem "$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs","$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs","$env:PUBLIC\\Desktop",([Environment]::GetFolderPath('Desktop')) -Recurse -Filter *.lnk |
  ForEach-Object { $l=$s.CreateShortcut($_.FullName); if($l.TargetPath -like '*.exe'){ [pscustomobject]@{Name=$_.BaseName; At=$l.TargetPath; Args=$l.Arguments} } }"""
-    for r in psj(script, 60):
-        at = _real_exe(r["At"], r.get("Args") or "")
+    return [(r["Name"], _real_exe(r["At"], r.get("Args") or "")) for r in psj(script, 60)]
+
+
+def _windows():
+    shut, rows, seen = _closed(), [], set()
+    for name, at in _doorways():
         low = os.path.normcase(at)
         if low in seen or not os.path.isfile(at) or low.startswith(os.path.normcase(str(WINDIR))) or NEVER.search(at) or re.search(r"(?i)\\(unins|uninst|setup|au_)[^\\]*\.exe$", at):
             continue
         seen.add(low)
-        rows.append({"id": f"exe:{at}", "name": r["Name"], "on": low not in shut})
+        rows.append({"id": f"exe:{at}", "name": name, "on": low not in shut})
     for sid in win.subkeys(BOXES):
         name = str(win.get(f"{BOXES}\\{sid}", "DisplayName", ""))
         if name and not name.startswith(("@", "ms-resource")) and "\\" not in name:
@@ -67,15 +71,20 @@ def _real_exe(at, args):
     return at
 
 
-def _family(at):
-    """The program and its helpers, which are the ones that go out many times."""
+SHARED = {"downloads", "descargas", "desktop", "escritorio", "documents", "documentos", "temp", "tmp", "bin", "tools", "portable", "portableapps"}
+
+
+def _family(at, others=()):
+    """The program and its helpers, which are the ones that go out many times. Never those of a folder where there is a bit of everything, nor
+    «others»: what has its own place in the start menu is another program."""
     top, out = Path(at).parent, [at]
-    if len(top.parts) < 3 or core.HOME == top or str(top).lower() in (str(core.PROGRAMS).lower(), os.environ.get("ProgramFiles(x86)", "").lower()):
+    if len(top.parts) < 3 or core.HOME == top or top.name.lower() in SHARED or str(top).lower() in (str(core.PROGRAMS).lower(), os.environ.get("ProgramFiles(x86)", "").lower()):
         return out
+    alone = {os.path.normcase(x) for x in others}
     for n, f in enumerate(p for pattern in ("*.exe", "*/*.exe", "*/*/*.exe") for p in top.glob(pattern)):
         if n > 40:
             break
-        if str(f).lower() != at.lower():
+        if str(f).lower() != at.lower() and os.path.normcase(str(f)) not in alone:
             out.append(str(f))
     return out
 
@@ -107,11 +116,10 @@ def _linux():
                 seen.add(exe)
                 rows.append({"id": f"bin:{exe}", "name": v.get(f"Name[{language()}]") or v.get("Name", os.path.basename(exe)), "on": not (ARMOR / f"kernice-{_tag(exe)}").exists()})
     if tool("flatpak"):
-        shut = {f.name for d in (HOME / ".local/share/flatpak/overrides", Path("/var/lib/flatpak/overrides")) if d.is_dir() for f in d.iterdir() if re.search(r"^shared=.*!network", read(f), re.M)}
         for line in run(["flatpak", "list", "--app", "--columns=application,name"], 30)[1].splitlines():
             i, _, name = line.partition("\t")
             if re.fullmatch(r"[\w.-]+\.[\w.-]+", i):
-                rows.append({"id": f"flatpak:{i}", "name": name or i, "on": i not in shut})
+                rows.append({"id": f"flatpak:{i}", "name": name or i, "on": _flat_open(i)})
     if tool("snap"):
         for line in run(["snap", "connections", "--all"], 30)[1].splitlines()[1:]:
             r = line.split()
@@ -171,7 +179,7 @@ def _close(kind, at, name):
         if kind == "pack":
             ps("New-NetFirewallRule -DisplayName $env:K_N -Direction Outbound -Action Block -Package $env:K_P -Profile Any | Out-Null", 60, K_N=label, K_P=at)
         else:
-            for exe in _family(at):
+            for exe in _family(at, [x for _, x in _doorways()]):
                 run(["netsh", "advfirewall", "firewall", "add", "rule", f"name={label}", "dir=out", "action=block", f"program={exe}", "enable=yes", "profile=any"], 30)
         return os.path.normcase(at) in _closed()
     if kind == "snap":
@@ -199,7 +207,9 @@ def _open(d):
         if os.path.normcase(at) in _closed():
             raise OSError(d["label"])
     elif kind == "snap":
-        run(["snap", "connect", at], 60)
+        code, out = run(["snap", "connect", at], 60)
+        if code and tool("snap") and ok(["snap", "list", at.partition(":")[0]]):       # whoever is not there needs no internet
+            raise OSError(out[-160:])
     elif kind == "bin":
         f = Path(d["file"])
         if f.parent == ARMOR and f.exists():
@@ -214,13 +224,14 @@ def _root(_ctx, args):
     if kind == "flatpak":
         return {}
     if args.get("on"):
-        for r in journal().all():
-            if r["group"] == "wall" and r["data"]["at"] == args["id"]:
-                _, failed = journal().undo(ids=[r["id"]])
-                if failed:
-                    raise Refused("err.failed", why=failed[0]["why"])
-                return {"on": True}
-        raise Refused("err.unknown")
+        label = _closed().get(os.path.normcase(at)) if WIN else None      # it may have been closed as the helper of another one
+        rows = [r["id"] for r in journal().all() if r["group"] == "wall" and (r["data"]["at"] == args["id"] or label and r["data"].get("label") == label)]
+        if not rows:
+            raise Refused("err.unknown")
+        _, failed = journal().undo(ids=rows)
+        if failed:
+            raise Refused("err.failed", why=failed[0]["why"])
+        return {"on": True}
     name = str(args.get("name", ""))[:60]
     fine = kind == "snap" and re.fullmatch(r"[\w.-]+:[\w-]+", at) or kind == "pack" and re.fullmatch(r"S-1-15-2(-\d+)+", at) or \
         kind == "exe" and WIN and os.path.isfile(at) and not os.path.normcase(at).startswith(os.path.normcase(str(WINDIR))) or kind == "bin" and LINUX and re.fullmatch(r"/[\w./+ -]+", at) and os.path.realpath(at) == at and os.access(at, os.X_OK)
@@ -237,26 +248,64 @@ def _user(_ctx, args):
     kind, _, at = str(args.get("id", "")).partition(":")
     if kind != "flatpak" or not re.fullmatch(r"[\w.-]+", at):
         return {}
-    if args.get("on"):
-        _, failed = journal().undo("wall", f"wall:{at}")
-        run(["flatpak", "override", "--user", "--share=network", at], 30)
-        return {"on": not failed}
-    journal().add(f"wall:{at}", "cmd", {"at": args["id"], "back": ["flatpak", "override", "--user", "--share=network", at]}, "wall")
-    if not ok(["flatpak", "override", "--user", "--unshare=network", at], 30):
-        raise Refused("err.failed", why="flatpak")
-    return {"on": False}
+    on, key = bool(args.get("on")), f"wall:{at}"
+    _, failed = journal().undo("wall", key)
+    if failed:
+        raise Refused("err.failed", why=failed[0]["why"])
+    if _flat_open(at) != on:
+        journal().add(key, "flat", {"at": args["id"], "old": _flat_says(FLAT[0] / at)}, "wall")
+        if not ok(["flatpak", "override", "--user", f"--{'' if on else 'un'}share=network", at], 30):
+            journal().undo("wall", key)
+            raise Refused("err.failed", why="flatpak")
+    return {"on": on}
+
+
+FLAT = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "flatpak/overrides", Path("/var/lib/flatpak/overrides")
+
+
+def _flat_says(f):
+    """«network», «!network» or nothing: what this file of Flatpak says of the internet."""
+    said = [x.strip() for row in re.findall(r"^shared=(.*)$", read(f), re.M) for x in row.split(";")]
+    return next((x for x in reversed(said) if x in ("network", "!network")), "")
+
+
+def _flat_open(at):
+    """Can it go out? The last word is of the person, then of the PC, then of whoever made the program: many come without internet."""
+    for f in (FLAT[0] / at, FLAT[1] / at):
+        if _flat_says(f):
+            return _flat_says(f) == "network"
+    made = [d.parent / "app" / at / "current/active/metadata" for d in FLAT]
+    return next((_flat_says(f) == "network" for f in made if read(f)), True)
+
+
+@undoes("flat")
+def _unflat(d):
+    """To what it said before. If it said nothing, it says nothing again: opening it would give internet to a program that never had it."""
+    at = d["at"].partition(":")[2]
+    if d["old"]:
+        if not ok(["flatpak", "override", "--user", f"--{'un' if d['old'][0] == '!' else ''}share=network", at], 30):
+            raise OSError("flatpak")
+        return
+    f = FLAT[0] / at
+    text = read(f)
+    new = re.sub(r"^shared=(.*)\n?", lambda m: "".join(f"shared={rest}\n" for rest in [";".join(x for x in m[1].split(";") if x.strip() not in ("network", "!network", ""))] if rest), text, flags=re.M)
+    if new.strip() in ("", "[Context]"):
+        f.unlink(missing_ok=True)
+    elif new != text:
+        core.save(f, new.strip() + "\n")
 
 
 def again():
     """A program that updates itself changes its folder: the door is closed again where it is now. For the weekly look."""
     if not WIN:
         return 0
-    n = 0
+    n, others = 0, None
     for r in journal().all():
         d = r["data"]
         if r["kind"] == "wall" and d["at"].startswith("exe:"):
             at, shut = d["at"][4:], _closed()
-            for exe in _family(at) if os.path.isfile(at) else []:
+            others = [x for _, x in _doorways()] if others is None else others
+            for exe in _family(at, others) if os.path.isfile(at) else []:
                 if os.path.normcase(exe) not in shut:
                     n += ok(["netsh", "advfirewall", "firewall", "add", "rule", f"name={d['label']}", "dir=out", "action=block", f"program={exe}", "enable=yes", "profile=any"], 30)
     return n

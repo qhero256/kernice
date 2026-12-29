@@ -8,7 +8,7 @@ import clean
 import memory
 import startup
 import tweaks
-from core import STATE, USER, Ctx, Refused, action, checks, is_admin, journal, load, needs_root, save
+from core import STATE, USER, Ctx, Refused, action, checks, journal, load, needs_root, save
 
 
 def plan(everything=False):
@@ -93,7 +93,7 @@ def _pause(side, ctx):
 def _resume(side, ctx, args):
     f = _paused(side)
     mem = load(f, {})
-    out = tweaks._apply(side, _part(ctx, 0, 0.9), {"ids": mem.get("ids", [])})
+    out = tweaks._apply(side, _part(ctx, 0, 0.9), {"ids": args.get("ids", [])})
     turn = args.get("auto")
     if isinstance(turn, dict) and turn.get("on"):
         if side == "root" and mem.get("auto"):
@@ -128,8 +128,8 @@ def _resume_user(ctx, args):
 def _something(args):
     if not paused():
         raise Refused("err.nothing")
-    if not is_admin():
-        args.setdefault("auto", auto.turn(True))    # who asks for it, for the automatic part
+    args.setdefault("auto", auto.turn(True))    # who asks for it, for the automatic part
+    args["ids"] = [i for s in ("root", "user") for i in load(_paused(s), {}).get("ids", [])]      # each side does its own: where everybody is the administrator, one journal has them all
 
 
 needs_root("pause", lambda _args: True)

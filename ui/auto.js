@@ -103,12 +103,12 @@ PAGES.power = (main) => {
 PAGES.back = (main) => {
   const place = h("div", { class: "page" });
   const load = () => fill(place, () => api("history"), (list) => {
-    const most = h("input", { type: "checkbox" }), named = (f) => has(`tw.${f.key}`) ? t(`tw.${f.key}`) : has(f.key) ? t(f.key) : f.key;
+    const most = h("input", { type: "checkbox" });
     const all = async () => {
       if (!await ask({ title: t("back.all"), body: [t("un.what"), t("back.not")], yes: t("back.go") })) return;
       const r = await job("restore", { remove: most.checked });
       await load();
-      place.prepend(note(t("un.done", { n: r.undone }), "good"), failures((r.failed || []).map((f) => ({ name: named(f), why: f.why })), (f) => f.name) || "");
+      place.prepend(note(t("un.done", { n: r.undone }), "good"), failures((r.failed || []).map((f) => ({ name: called(f), key: f.why, a: f.a, why: f.why })), (f) => f.name) || "");
     };
     const one = (r) => line(called(r), [t(`hi.${r.group}`), day(r.t, true), r.size ? size(r.size) : "", r.days !== undefined ? t("back.days", { n: r.days }) : ""].filter(Boolean).join(" · "), btn(t("back.one"), async () => {
       const x = await job("undo", { ids: r.ids });
@@ -117,7 +117,12 @@ PAGES.back = (main) => {
     }, "small act"));
     const bye = async () => {
       if (!await ask({ title: t("back.bye"), body: t("un.kernice"), yes: t("back.bye.go"), cls: "danger" })) return;
-      const { how } = await job("uninstall");
+      let end;
+      try { end = await job("uninstall"); } catch (e) {
+        if (e.key !== "err.undo" || !await ask({ title: t("err.undo", e.a), body: t("un.anyway"), yes: t("un.anyway.go"), cls: "danger" })) throw e;
+        end = await job("uninstall", { anyway: true });
+      }
+      const { how } = end;
       PAGE++;
       document.body.replaceChildren(h("main", {}, h("div", { class: "page" }, h("h1", { text: t(how === "folder" ? "un.folder" : "un.bye") }))));
     };

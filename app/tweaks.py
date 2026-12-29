@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 import machine
-from core import HOME, MAC, OS, STATE, WIN, Refused, action, journal, load, needs_root, ok, psj, read, run, save, set_file, set_sys, tool, undoes
+from core import HOME, MAC, OS, STATE, WIN, Refused, action, journal, load, needs_root, ok, ps_with, psj, read, run, save, set_file, set_sys, tool, undoes, wish
 
 if WIN:
     import win
@@ -49,7 +49,9 @@ z() {
   for a in zstd lz4 lzo-rle; do echo $a > /sys/block/zram$n/comp_algorithm 2>/dev/null && break; done
   echo "$1" > /sys/block/zram$n/disksize && mkswap /dev/zram$n >/dev/null && swapon -p 100 /dev/zram$n && echo $n > /run/kernice-zram
 }
+v() { grep -q '^/dev/zram' /proc/swaps && w "$1" "$2"; }
 """
+ONLY_ZRAM = ("/proc/sys/vm/swappiness", "/proc/sys/vm/page-cluster", "/proc/sys/vm/watermark_boost_factor", "/sys/module/zswap/parameters/enabled")     # good with it, and bad if it did not turn on
 
 
 def _boot(change):
@@ -67,9 +69,11 @@ def _boot(change):
         if tool("systemctl"):
             run(["systemctl", "daemon-reload"], 30)
         return
+    if not os.path.isdir("/run/systemd/system") and not CRON.parent.is_dir():
+        raise Refused("err.noboot")        # it would be lost the next time the PC starts, and nobody would know
     save(STATE / "boot.json", data)
     rows = [f"z {int(data['zram'])}"] if data.get("zram") else []
-    rows += [f"w '{p}' '{v}'" for p, v in sorted(data.get("sys", {}).items())]
+    rows += [f"{'v' if p in ONLY_ZRAM else 'w'} '{p}' '{v}'" for p, v in sorted(data.get("sys", {}).items())]
     save(sh, SCRIPT + "\n".join(rows) + "\nexit 0\n")
     if os.path.isdir("/run/systemd/system"):
         UNIT.write_text(f"[Unit]\nDescription=Kernice: memory settings\nAfter=local-fs.target systemd-sysctl.service\n\n"
@@ -96,6 +100,7 @@ def _unboot(d):
 
 @undoes("zram")
 def _unzram(_d):
+    journal().undo("boost", "vm")       # its values are only good with it: without it, everything would go to the disk
     n = read("/run/kernice-zram")
     if not n.isdigit() or not re.search(rf"^/dev/zram{n}\s", read("/proc/swaps"), re.M):
         return
@@ -167,20 +172,33 @@ def unit_state(unit, user=False):
     return run([*c, "is-enabled", unit], 10)[1].split("\n")[0].strip(), run([*c, "is-active", unit], 10)[1].strip() == "active"
 
 
-def unit_off(key, unit, user=False, group="boost"):
-    """A service that does not start by itself any more. Whoever needs it can still start it."""
+def unit_off(key, unit, user=False, group="boost", mask=False):
+    """A service that does not start by itself any more. Whoever needs it can still start it, except with `mask`: some are called by the programs
+    themselves as soon as they open, and «off» would last until then."""
     enabled, active = unit_state(unit, user)
-    if enabled != "enabled" and not (active and enabled in ("static", "enabled-runtime")):
+    if enabled not in ("enabled", "static", "disabled") if mask else enabled != "enabled" and not (active and enabled in ("static", "enabled-runtime")):
         return
     c = ["systemctl", *(["--user"] if user else [])]
-    journal().add(key, "unit", {"at": unit, "enabled": enabled == "enabled", "active": active, "user": user}, group)
-    run([*c, "disable", "--now", unit] if enabled == "enabled" else [*c, "stop", unit], 60)
+    rid = journal().add(key, "unit", {"at": unit, "enabled": enabled == "enabled", "active": active, "user": user, **({"mask": True} if mask else {})}, group)
+    code = run([*c, "mask", "--now", unit] if mask else [*c, "disable", "--now", unit] if enabled == "enabled" else [*c, "stop", unit], 60)[0]
+    if code and rid and mask:
+        journal().undo(ids=[rid])
 
 
 @undoes("unit")
 def _unit(d):
     c = ["systemctl", *(["--user"] if d["user"] else [])]
-    if d["enabled"] and not ok([*c, "enable", d["at"]], 60):
+    if not d.get("mask"):
+        for _ in range(2):
+            if "No files found" not in run([*c, "cat", d["at"]], 30)[1]:
+                break
+            run([*c, "daemon-reload"], 60)      # its file may have just come back
+        else:
+            return          # its program is not here any more: there is nothing to put back
+    if d.get("mask"):       # it was only covered: whether it starts by itself was never touched
+        if not ok([*c, "unmask", d["at"]], 60):
+            raise OSError(d["at"])
+    elif d["enabled"] and not ok([*c, "enable", d["at"]], 60):
         raise OSError(d["at"])
     if d["active"]:
         run([*c, "start", "--no-block", d["at"]], 60)
@@ -212,9 +230,16 @@ def modem():
     unit_off("modem", "ModemManager.service")
 
 
-@tweak("journal", "linux", when=lambda: os.path.isdir("/run/systemd/system"))
+def _sized():
+    """Has somebody already said how much the log can take? Theirs stays."""
+    files = [Path("/etc/systemd/journald.conf"), *(f for d in ("/etc", "/run", "/usr/lib", "/lib") for f in Path(d, "systemd/journald.conf.d").glob("*.conf") if f.name != "kernice.conf")]
+    return any(re.search(r"^\s*(System|Runtime)MaxUse\s*=\s*\S", read(f), re.M) for f in files)
+
+
+@tweak("journal", "linux", when=lambda: os.path.isdir("/run/systemd/system") and not _sized())
 def journal_size():
     """The log of the system keeps less in RAM and on the disk."""
+    journal().add("journal", "cmd", {"at": "journald", "back": ["systemctl", "try-restart", "systemd-journald"], "may_fail": True})      # what is undone last: with the file already gone
     set_file("journal", "/etc/systemd/journald.conf.d/kernice.conf", "[Journal]\nSystemMaxUse=200M\nRuntimeMaxUse=16M\n")
     run(["systemctl", "try-restart", "systemd-journald"], 30)
 
@@ -222,14 +247,24 @@ def journal_size():
 def gset(key, schema, name, value):
     code, old = run(["gsettings", "get", schema, name], 10)
     if code == 0 and old.strip() != value:
-        journal().add(key, "cmd", {"at": f"{schema} {name}", "back": ["gsettings", "set", schema, name, old.strip()], "may_fail": True})
+        journal().add(key, "cmd", {"at": f"{schema} {name}", "back": wish(schema, name, old.strip()), "may_fail": True})
         run(["gsettings", "set", schema, name, value], 10)
 
 
-@tweak("effects", "linux", "user", 2, when=lambda: bool(tool("gsettings")))
+EFFECTS = [(("gnome", "unity", "budgie", "pantheon"), [("org.gnome.desktop.interface", "enable-animations")]),
+           (("cinnamon",), [("org.cinnamon", "desktop-effects"), ("org.cinnamon.desktop.interface", "enable-animations")]),
+           (("mate",), [("org.mate.interface", "enable-animations")])]
+
+
+def _effects():
+    """Those of the desktop in use: the settings of the others may be here too, and nobody reads them."""
+    desk = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    return [row for names, rows in EFFECTS if any(n in desk for n in names) for row in rows]
+
+
+@tweak("effects", "linux", "user", 2, when=lambda: bool(tool("gsettings") and _effects()))
 def effects_linux():
-    for schema, name in (("org.gnome.desktop.interface", "enable-animations"), ("org.cinnamon", "desktop-effects"), ("org.cinnamon.desktop.interface", "enable-animations"),
-                         ("org.mate.interface", "enable-animations")):
+    for schema, name in _effects():
         gset("effects", schema, name, "false")
 
 
@@ -237,7 +272,7 @@ def effects_linux():
 def index_linux():
     """The one that reads all your files to find them sooner."""
     for unit in ("tracker-miner-fs-3.service", "localsearch-3.service", "tracker-miner-fs.service"):
-        unit_off("index", unit, True)
+        unit_off("index", unit, True, mask=True)
     if tool("balooctl") or tool("balooctl6"):
         b = "balooctl6" if tool("balooctl6") else "balooctl"
         if "running" in run([b, "status"], 15)[1].lower():
@@ -259,7 +294,8 @@ def autostart_off(key, name, group="boost"):
     head, rest = body.split("\n", 1) if "\n" in body else (body, "")
     while not head.startswith("[Desktop Entry]") and rest:
         head, rest = rest.split("\n", 1) if "\n" in rest else (rest, "")
-    set_file(key, HOME / ".config/autostart" / name, f"[Desktop Entry]\nHidden=true\n{re.sub(r'(?mi)^Hidden=.*$', '', rest)}", group)
+    rest = re.sub(r"(?mi)^Hidden[ \t]*=.*$", "", rest)
+    set_file(key, HOME / ".config/autostart" / name, f"[Desktop Entry]\nHidden=true\n{rest}", group)
     return True
 
 
@@ -292,8 +328,9 @@ def task_off(key, name, group="boost"):
     code, xml = run(["schtasks", "/Query", "/TN", name, "/XML"], 20)
     if code or re.search(r"<Settings>.*?<Enabled>false</Enabled>", xml, re.S):
         return
-    if ok(["schtasks", "/Change", "/TN", name, "/DISABLE"], 20):
-        journal().add(key, "cmd", {"at": name, "back": ["schtasks", "/Change", "/TN", name, "/ENABLE"]}, group)
+    note = journal().add(key, "cmd", {"at": name, "back": ["schtasks", "/Change", "/TN", name, "/ENABLE"]}, group)
+    if not ok(["schtasks", "/Change", "/TN", name, "/DISABLE"], 20) and note:
+        journal().drop(note)
 
 
 @tweak("services", "windows")
@@ -307,7 +344,9 @@ def services_windows():
 
 @tweak("telemetry", "windows")
 def telemetry():
-    win.set_reg("telemetry", r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "AllowTelemetry", 1)
+    at = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection"
+    if win.get(at, "AllowTelemetry") != 0:          # whoever had it lower keeps it lower
+        win.set_reg("telemetry", at, "AllowTelemetry", 1)
     for s in ("DiagTrack", "RetailDemo"):
         win.set_service("telemetry", s, 4)
     for t in TASKS:
@@ -322,8 +361,9 @@ def compress():
         if now.get(name) is not False:
             continue
         win.set_service("compress", "SysMain", 2)      # who does it: Windows would turn it on by itself, and nobody would turn it off again
-        if psj(f"Enable-MMAgent {flag} -ErrorAction Stop; 1"):
-            journal().add("compress", "cmd", {"at": name, "back": ["powershell", "-NoProfile", "-Command", f"Disable-MMAgent {flag}"]})
+        note = journal().add("compress", "cmd", {"at": name, "back": ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_with(f"Disable-MMAgent {flag}")]})
+        if not psj(f"Enable-MMAgent {flag} -ErrorAction Stop; 1") and note:
+            journal().drop(note)
 
 
 @tweak("pagefile", "windows", restart=True, when=lambda: win.mem()[0] < 32 << 30)
@@ -414,22 +454,45 @@ def hibernate():
 
 
 # --------------------------------------------------------------------------------------------------------------------------- macOS
-def default(key, domain, name, kind, value):
+def pmset(key, group, options, only="bcu"):
+    """How a Mac spends, each source with its own value (battery, plugged in, UPS). options: [(name, value)], from which the first one this Mac has."""
+    have = {}
+    for source, body in re.findall(r"^(Battery|AC|UPS) Power:[ \t]*\n((?:[ \t]+.*\n?)*)", run(["pmset", "-g", "custom"], 10)[1], re.M):
+        have["-" + {"Battery": "b", "AC": "c", "UPS": "u"}[source]] = dict(re.findall(r"^\s+(\w+)[ \t]+(-?\d+)[ \t]*$", body, re.M))
+    for name, want in options:
+        if any(name in v for v in have.values()):
+            was = {s: v[name] for s, v in have.items() if s[1] in only and v.get(name, want) != want}
+            if was:
+                journal().add(key, "many", {"at": name, "back": [["pmset", s, name, v] for s, v in was.items()]}, group)
+            for s in was:
+                run(["pmset", s, name, want], 10)
+            return bool(was)
+    return False
+
+
+def default(key, domain, name, kind, value, group="boost", then=None):
+    """A setting of the Mac. `then`: the order that makes it be seen when it goes back. Says whether there was something to change."""
     code, old = run(["defaults", "read", domain, name], 10)
-    if code == 0 and old.strip() == str(value):
-        return
+    old = old.strip()
     t = re.sub(r"^Type is ", "", run(["defaults", "read-type", domain, name], 10)[1].strip())
     t = {"boolean": "bool", "integer": "int"}.get(t, t)
-    back = ["defaults", "write", domain, name, f"-{t}", old.strip()] if code == 0 else ["defaults", "delete", domain, name]
-    journal().add(key, "cmd", {"at": f"{domain} {name}", "back": back, "may_fail": True})
+    if t == "bool":        # it reads 1 and 0 and is written with words
+        old = {"1": "true", "0": "false"}.get(old, old)
+    if code == 0 and old == str(value):
+        return False
+    back = ["defaults", "write", domain, name, f"-{t}", old] if code == 0 else ["defaults", "delete", domain, name]
+    journal().add(key, "cmd", {"at": f"{domain} {name}", "back": back, "may_fail": True, **({"then": then} if then else {})}, group)
     run(["defaults", "write", domain, name, f"-{kind}", str(value)], 10)
+    return True
 
 
 @tweak("effects", "mac", "user", 2)
 def effects_mac():
     default("effects", "NSGlobalDomain", "NSAutomaticWindowAnimationsEnabled", "bool", "false")
-    default("effects", "com.apple.dock", "launchanim", "bool", "false")
-    default("effects", "com.apple.dock", "expose-animation-duration", "float", "0.1")
+    again = ["killall", "Dock"]        # once: with the last one to go back, which is the first one written down
+    for name, kind, value in (("launchanim", "bool", "false"), ("expose-animation-duration", "float", "0.1")):
+        if default("effects", "com.apple.dock", name, kind, value, then=again):
+            again = None
 
 
 @tweak("reopen", "mac", "user")
@@ -441,10 +504,7 @@ def reopen():
 @tweak("nap", "mac")
 def nap():
     """Waking up while it sleeps to look for mail."""
-    m = re.search(r"^\s*powernap\s+(\d)", run(["pmset", "-g"], 10)[1], re.M)
-    if m and m[1] == "1":
-        journal().add("nap", "cmd", {"at": "powernap", "back": ["pmset", "-a", "powernap", "1"]})
-        run(["pmset", "-a", "powernap", "0"], 10)
+    pmset("nap", "boost", [("powernap", "0")])
 
 
 # ---------------------------------------------------------------------------------------------------------------------------- orders
@@ -483,7 +543,7 @@ def _apply(side, ctx, args):
                 out["already"].append(i)
                 journal().add(i, "none", {"at": i})
         except Refused as e:
-            out["failed"].append({"id": i, "key": e.key})
+            out["failed"].append({"id": i, "key": e.key, "a": e.args_})
         except PermissionError:
             out["failed"].append({"id": i, "key": "err.guarded"})
         except Exception as e:   # one that fails is put back, and the rest go on

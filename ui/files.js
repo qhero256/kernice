@@ -15,7 +15,7 @@ PAGES.undelete = (main) => {
   const place = h("div", { class: "page" }), out = h("div", { class: "page" });
   const show = (d) => {
     const find = h("input", { type: "search", placeholder: t("ud.find"), "aria-label": t("ud.find"), oninput: () => draw() }), list = h("div"), chosen = new Set(), many = h("span", { class: "dim" });
-    const count = () => { const some = d.rows.filter((r) => chosen.has(r.id)); many.textContent = some.length ? t("ud.chosen", { n: some.length, size: some.reduce((s, r) => s + (r.size || 0), 0) }) : ""; };
+    const count = () => { const some = d.rows.filter((r) => chosen.has(r.id)); many.textContent = some.length ? bidi(t("ud.chosen", { n: some.length, size: some.reduce((s, r) => s + (r.size || 0), 0) })) : ""; };
     const draw = () => {
       const word = plain(find.value.trim()), some = d.rows.filter((r) => plain(`${r.name} ${r.path || ""}`).includes(word));
       list.replaceChildren(rows(some.slice(0, 300).map((r) => {
@@ -66,8 +66,10 @@ PAGES.mend = (main) => {
 };
 
 PAGES.pack = (main) => {
-  const place = h("div", { class: "page" }), isPacked = (p) => /\.(zip|7z|rar|tar|tgz|txz|gz|xz|bz2|zst)$/i.test(p);
-  const open = async (path) => { const r = await job("unpack", { path }, { slow: true }); place.replaceChildren(note(t("pk.opened", { n: r.files, size: r.size, to: r.to }), "good")); };
+  const place = h("div", { class: "page" }), isPacked = (p) => /\.(zip|7z|rar|tar|tgz|txz|tbz2?|gz|xz|bz2|zst|cab|lzma)$/i.test(p);
+  const open = async (path) => { const r = await job("unpack", { path }, { slow: true });
+    place.replaceChildren(note(t("pk.opened", { n: r.files, size: r.size, to: r.to }), "good"), r.left.length ? note(t("pk.out", { names: r.left.map(last) }), "warn") : "");
+  };
   const look = (paths) => scan(place, "pack_look", { paths }, (d) => {
     const power = choice(["fast", "good", "max"].map((k) => [k, t(`pk.${k}`), t(`pk.${k}.s`)]), "good", null, t("pk.power"));
     const go = async () => {

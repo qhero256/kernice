@@ -50,7 +50,7 @@ def main(argv):
         return tray.main(argv[1:])
     if first == "farewell":
         import setup
-        return setup.farewell()
+        return setup.others() if argv[1:2] == ["others"] else setup.farewell(argv[1:2] == ["mine"])
     as_the_user()
     import cli
     return cli.main(argv)

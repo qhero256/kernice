@@ -17,8 +17,8 @@ from core import USER, WIN, Refused, action, journal, open_url, ps, psj, size_of
 
 # group → (advised to take out if the person has nothing inside, names of the packages)
 GROUPS = {
-    "trial": (True, r"(king\.com\.\w+|\S*\.?(CandyCrush\w*|BubbleWitch\w*|FarmVille\w*|MarchofEmpires|Asphalt\w*|HiddenCity\w*|RoyalRevolt\w*|CaesarsSlots\w*|CookingFever|DisneyMagicKingdoms|Netflix|Disney|AmazonVideo\w*|"
-                    r"PrimeVideo|Facebook|Instagram|TikTok|Twitter|LinkedInforWindows|Spotify\w*|Hulu\w*|PandoraMediaInc|iHeartRadio|TuneInRadio|Plex|Shazam|Viber|Duolingo\w*|Flipboard|EclipseManager|ActiproSoftware\w*|"
+    "trial": (True, r"(king\.com\.\w+|(\S*\.)?(CandyCrush\w*|BubbleWitch\w*|FarmVille\w*|MarchofEmpires|Asphalt\w*|HiddenCity\w*|RoyalRevolt\w*|CaesarsSlots\w*|CookingFever|DisneyMagicKingdoms|Netflix|Disney(\.\w+)?|AmazonVideo\w*|"
+                    r"PrimeVideo|Facebook|Instagram|TikTok|Twitter|LinkedInforWindows|Spotify\w*|Hulu\w*|PandoraMediaInc(\.\w+)?|iHeartRadio|TuneInRadio|Plex|Shazam|Viber|Duolingo\w*|Flipboard|EclipseManager|ActiproSoftware\w*|"
                     r"AdobePhotoshopExpress|AutodeskSketchBook|PicsArt\S*|Wunderlist|XING|Booking\w*|WhatsNew|McAfee\w*|Norton\w*|ExpressVPN|WildTangent\w*|DropboxOEM|DropboxPromotion))"),
     "news": (True, r"Microsoft\.(Bing(?!Search)\w+|News|Getstarted|Advertising\S*|MicrosoftTips)"),
     "old": (True, r"Microsoft\.(3DBuilder|Microsoft3DViewer|Print3D|MSPaint3D|MixedReality\.Portal|549981C3F5F10|Messaging|OneConnect|SkypeApp|People|Wallet|NetworkSpeedTest|windowscommunicationsapps|XboxApp|ZuneVideo|WindowsMaps|"
@@ -31,10 +31,11 @@ GROUPS = {
     "maker": (False, r"AD2F1837\.\w+|\S*\.(Dell\w+|DellInc\S*|Lenovo\w+|LenovoCompanion|LenovoVantage|Acer\w+|NitroSense\w*|PredatorSense\w*|ArmouryCrate\w*|MyASUS|ASUS\w+|ScreenXpert|Samsung\w+|SamsungSettings|MSICenter|DragonCenter|LG\w+)"),
 }
 # whatever the lists say, never: without them other things stop working
-NEVER = re.compile(r"(?i)(WindowsStore|StorePurchase|DesktopAppInstaller|SecHealthUI|MicrosoftEdge|WindowsTerminal|GetHelp|Xbox\.TCUI|XboxIdentityProvider|XboxSpeechToText|VCLibs|NET\.Native|UI\.Xaml|WindowsAppRuntime|Extension|LanguageExperience|"
+NEVER = re.compile(r"(?i)(WindowsStore|StorePurchase|DesktopAppInstaller|SecHealthUI|MicrosoftEdge|WindowsTerminal|WindowsSubsystem|GetHelp|Xbox\.TCUI|XboxIdentityProvider|XboxSpeechToText|VCLibs|NET\.Native|UI\.Xaml|WindowsAppRuntime|Extension|LanguageExperience|"
                    r"NVIDIACorp|Realtek|IntelGraphics|AdvancedMicroDevices|Dolby|Synaptics|Waves|DTS)")
-OWN = ("LocalState", "RoamingState", "Settings")     # what the person has inside an app
+OWN = ("LocalState", "RoamingState", "Settings", "LocalCache/Local", "LocalCache/Roaming")     # what the person has inside an app. The last two, those that were made as programs of always
 KEEP = 500 << 20
+SHOP = True     # may the page of the shop be opened? Not when everything is put back at once: there would be one for each app
 
 
 def group_of(name):
@@ -82,18 +83,21 @@ def take(ctx, args):
         if not a:       # not in the lists, or gone already
             failed.append({"id": i, "key": "err.noapp", "a": {}})
             continue
-        ctx.say("db.taking", name=a["Title"] if not a["Title"].startswith("ms-resource") else i)
+        title = i if a["Title"].startswith("ms-resource") else a["Title"]
+        ctx.say("db.taking", name=title)
         ctx.bar(n / len(want))
         try:
             kept = _keep(a["Fam"])
             row = {"at": a["Fam"], "name": i, "full": a["Full"], "kept": kept, "size": size_of(kept) if kept else 0}
-            if not journal().add("appx", "appx", row, "debloat"):
+            if not journal().add(title, "appx", row, "debloat"):      # each one with its name: one can come back alone
                 for r in journal().all():       # taken out before, and the person had put it in again: what counts is what was inside now
                     if r["kind"] == "appx" and r["data"]["at"] == a["Fam"]:
                         journal().change(r["id"], {**row, "kept": kept or r["data"].get("kept", "")})
             said = ps("Remove-AppxPackage -Package $env:K_P -ErrorAction Stop; 'gone'", 300, K_P=a["Full"])[1].strip()
-            if not said.endswith("gone"):
-                _forget(a["Fam"])
+            still = "gone" if said.endswith("gone") else ps("try{ if(Get-AppxPackage -Name $env:K_N -ErrorAction Stop){'here'}else{'gone'} }catch{'?'}", 120, K_N=i)[1].strip()
+            if still != "gone":       # it may have gone although it complained: then what was kept of it is still needed
+                if still == "here":
+                    _forget(a["Fam"])
                 raise Refused("err.failed", why=said[-160:])
             done.append(i)
         except Refused as e:
@@ -106,16 +110,16 @@ def take(ctx, args):
 def _keep(family):
     """What the person had inside the app, copied aside before it goes. Gives where, or an empty text if there was nothing."""
     home = Path(os.environ["LOCALAPPDATA"]) / "Packages" / family
-    parts = [home / d for d in OWN if (home / d).is_dir() and size_of(home / d) > 0]
-    size = sum(map(size_of, parts))
+    parts = [d for d in OWN if (home / d).is_dir() and size_of(home / d) > 0]
+    size = sum(size_of(home / d) for d in parts)
     if not parts:
         return ""
     if size > KEEP:
         raise Refused("err.toomuch", size=size)
     to = USER / "apps" / re.sub(r"[^\w.-]", "_", family)
     shutil.rmtree(to, ignore_errors=True)
-    for p in parts:
-        shutil.copytree(p, to / p.name, ignore_dangling_symlinks=True)
+    for d in parts:
+        shutil.copytree(home / d, to / d, ignore_dangling_symlinks=True)
     return str(to)
 
 
@@ -137,8 +141,9 @@ if(-not (Get-AppxPackage -Name $n)){ try{ Add-AppxPackage -RegisterByFamilyName 
   if($k.Path){ Add-AppxPackage -Register $k.Path -DisableDevelopmentMode -ErrorAction SilentlyContinue } } }
 if(Get-AppxPackage -Name $n){'here'}""", 300, K_F=d["at"], K_N=d["name"])[1].strip()
     if not said.endswith("here"):
-        if re.fullmatch(r"[\w.-]{3,120}", d["at"]):
-            open_url("ms-windows-store://pdp/?PFN=" + d["at"])
+        if not SHOP or not re.fullmatch(r"[\w.-]{3,120}", d["at"]):
+            raise Refused("err.shop")
+        open_url("ms-windows-store://pdp/?PFN=" + d["at"])
         raise Refused("err.store")
     kept = Path(d.get("kept") or "?")
     if kept.is_dir() and USER in kept.parents:

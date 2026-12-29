@@ -20,7 +20,7 @@ PAGES.state = (main) => {
   top.append(spin());
   let names = {};
   live((d) => {
-    const { mem } = d, b = d.battery, hottest = [...d.temps].sort((x, y) => y.c / (y.max || 100) - x.c / (x.max || 100))[0];
+    const { mem } = d, b = d.battery, worry = ["hot", "warm"], rank = (x) => worry.includes(x.state) ? 2 - worry.indexOf(x.state) : 0, hottest = [...d.temps].sort((x, y) => rank(y) - rank(x) || y.c - x.c)[0];
     top.replaceChildren(...[
       d.cpu === null ? null : dial(t("lv.cpu"), pct(d.cpu / 100), d.cpu / 100, d.cpu > 90 ? "warn" : "", d.mhz ? `${(d.mhz / 1000).toLocaleString(ME.lang, { maximumFractionDigits: 1 })} GHz` : ""),
       mem && dial(t("nav.memory"), pct(mem.used / mem.total), mem.used / mem.total, mem.used / mem.total > 0.9 ? "warn" : "", `${size(mem.used)} / ${size(mem.total)}`),
@@ -31,9 +31,9 @@ PAGES.state = (main) => {
     said.replaceChildren(...[d.temps.some((x) => x.state === "hot") && h("div", { class: "alert bad" }, h("p", { class: "grow", text: t("lv.hot") })), (d.slowed > 100 || d.slowed && ME.os !== "linux") && h("div", { class: "alert warn" }, h("p", { class: "grow", text: t("lv.slowed") }))].filter(Boolean));
     heat.replaceChildren(d.temps.length ? rows(d.temps.map((x) => line(t(`lv.${x.part}`), ["gpu", "disk"].includes(x.part) ? x.name : "", tag(t(x.state === "hot" ? "lv.hot.short" : `lv.${x.state}`), HEAT[x.state]), h("span", { class: "num", text: degrees(x.c) })))) : h("p", { class: "dim", text: t("lv.nosensor") }),
       d.fans.length ? rows(d.fans.map((x) => line(t("lv.fan"), x.name || "", h("span", { class: "num", text: `${(x.rpm ?? x.n ?? 0).toLocaleString(ME.lang)} rpm` })))) : "");
-    disks.replaceChildren(rows(d.disks.map((x) => line(names[x.id] || x.id, [`${t("lv.read")} ${flow(x.read)} · ${t("lv.write")} ${flow(x.write)}`, h("div", { class: "meter" }, h("i", { style: `width:${Math.min(100, x.busy || 0)}%` }))], h("span", { class: "num dim", text: t("lv.busy", { n: Math.round(x.busy || 0) }) })))));
+    disks.replaceChildren(rows(d.disks.map((x) => line(names[x.id] || t("lv.disk"), [`${t("lv.read")} ${flow(x.read)} · ${t("lv.write")} ${flow(x.write)}`, h("div", { class: "meter" }, h("i", { style: `width:${Math.min(100, x.busy || 0)}%` }))], h("span", { class: "num dim", text: t("lv.busy", { n: Math.round(x.busy || 0) }) })))));
     net.replaceChildren(rows(line(t("lv.now"), `↓ ${rate(d.net.down)} · ↑ ${rate(d.net.up)}`, link("speed", t("p.speed"))), d.net.links.map((x) => line(d.net.links.filter((y) => y.kind === x.kind).length > 1 ? `${t(`lv.${x.kind}`)} · ${x.name}` : t(`lv.${x.kind}`), [t(x.up ? "lv.on" : "lv.off"), x.up && x.mbps ? `${x.mbps.toLocaleString(ME.lang)} Mbps` : "", x.signal ? t("lv.signal", { n: x.signal }) : ""].filter(Boolean).join(" · "), x.bad > 100 ? tag(t("lv.badcable"), "warn") : null))));
-  }, 2500, "live");
+  }, 2500, "live", (e) => top.replaceChildren(note(e.message, "bad")));
   api("disks").then((all) => {
     names = Object.fromEntries(all.map((x) => [x.id, x.name]));
     health.replaceChildren(h("h3", { text: t("lv.health") }), rows(all.map((x) => line(x.name, [`${size(x.size)} · ${t(x.usb ? "dk.usb" : x.ssd ? "dk.ssd" : "dk.hdd")}`, x.temp ? degrees(x.temp) : ""].filter(Boolean).join(" · "), tag(t(`dk.${x.state}`), HEALTH[x.state])))), h("p", {}, link("disks", t("p.disks"))));
@@ -43,9 +43,9 @@ PAGES.state = (main) => {
 PAGES.battery = (main) => {
   const place = h("div", { class: "page" });
   const load = () => fill(place, () => api("battery"), (d) => {
-    if (!d.there) return nothing("bt.none");
+    if (!d.there) return d.laptop ? [note(t("bt.gone"), "warn"), card(h("p", { text: t("do.refit") }))] : nothing("bt.none");
     const steps = (d.steps && d.steps.length ? d.steps : [60, 80, 100]), set = async (args, ok) => { await job("battery", args); toast(t(ok)); load(); };
-    const pick = choice(steps.map((n) => [n, `${n} %`, t(n >= 100 ? "bt.s100" : n >= 80 ? "bt.s80" : "bt.s60")]), d.limit || 100, async (n) => { try { await set({ limit: n }, "bt.saved"); } catch (e) { load(); throw e; } }, t("bt.pick"));
+    const pick = choice(steps.map((n) => [n, `${n} %`, t(n >= 100 ? "bt.s100" : n >= 90 ? "bt.s90" : n >= 80 ? "bt.s80" : "bt.s60")]), d.limit || 100, async (n) => { try { await set({ limit: n }, "bt.saved"); } catch (e) { load(); throw e; } }, t("bt.pick"));
     return [h("div", { class: "dials" }, dial(t("bt.now"), pct((d.pct || 0) / 100), (d.pct || 0) / 100, d.pct < 15 && !d.charging ? "bad" : "", t(d.away ? "lv.unplugged" : "lv.plugged")),
       d.health ? dial(t("bt.health"), pct(d.health / 100), d.health / 100, d.health < 60 ? "bad" : d.health < 80 ? "warn" : "good", t(d.health < 60 ? "bt.h.old" : d.health < 80 ? "bt.h.used" : "bt.h.good")) : null,
       d.cycles ? dial(t("bt.cycles"), d.cycles.toLocaleString(ME.lang), null, "", t("bt.cycles.s")) : null, d.temp ? dial(t("lv.heat"), degrees(d.temp), d.temp / 60, d.temp >= 45 ? "bad" : d.temp >= 38 ? "warn" : "good") : null),
@@ -80,8 +80,8 @@ PAGES.hour = (main) => {
   const load = () => fill(place, () => api("clock"), (d) => {
     off = d.off || 0;
     const wrong = Math.abs(off) > 30, how = d.net ? t(wrong ? "ck.wrong" : "ck.right", { n: Math.round(Math.abs(off)) }) : t("ck.nonet");
-    return [card(h("div", { class: "go" }, h("div", { class: "grow" }, clock, h("p", { class: "dim", text: `${new Date(Date.now() + off * 1000).toLocaleDateString(ME.lang, { dateStyle: "full" })} · ${d.zone || ""}` })), btn(t("ck.fix"), async () => { const r = await job("clock"); toast(t(r.how === "net" ? "ck.done.net" : "ck.done.guess")); load(); }, `act ${wrong ? "main" : ""}`)), note(how, wrong ? "bad" : d.net ? "good" : "")),
-      d.dead.length ? card(h("h2", { text: t("ck.dead") }), h("ul", {}, d.dead.map((k) => h("li", { text: t(k) }))), h("p", { text: t(d.laptop ? "ck.pile.laptop" : "ck.pile") })) : note(t("ck.alive"), "good"),
+    return [card(h("div", { class: "go" }, h("div", { class: "grow" }, clock, h("p", { class: "dim", text: `${new Date(Date.now() + off * 1000).toLocaleDateString(ME.lang, { dateStyle: "full" })} · ${d.zone || ""}` })), btn(t("ck.fix"), async () => { const r = await job("clock"); toast(t(r.how === "net" ? "ck.done.net" : r.how === "sum" ? "ck.done.guess" : "ck.nonet")); load(); }, `act ${wrong ? "main" : ""}`)), note(how, wrong ? "bad" : d.net ? "good" : "")),
+      d.dead.length ? card(h("h2", { text: t("ck.dead") }), h("ul", {}, d.dead.map((k) => h("li", { text: t(k) }))), h("p", { text: t(d.laptop ? "ck.pile.laptop" : "ck.pile") })) : note(t(d.own ? "ck.alive" : "ck.none"), d.own ? "good" : ""),
       d.fixed.length ? card(h("h2", { text: t("ck.log") }), rows([...d.fixed].reverse().map((x) => line(day(x.t, true), t(x.how === "net" ? "ck.done.net" : "ck.done.guess"), h("span", { class: "num dim", text: long(Math.abs(x.by)) }))))) : null,
       d.kept ? note(t("ck.kept"), "good") : card(h("div", { class: "go" }, h("div", { class: "grow" }, h("b", { text: t("ck.keep") }), h("p", { class: "dim", text: t("ck.keep.why") })), link("rules", t("p.rules"))))];
   });

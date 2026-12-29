@@ -19,6 +19,7 @@ import shutil
 import time
 from pathlib import Path
 
+import core
 import disks
 from core import LINUX, MAC, WIN, Refused, action, needs_root, psj, read, run
 
@@ -29,15 +30,17 @@ if WIN:
 
 MB = 1 << 20
 #         brand            how it is named                       IEEE number of the maker (SATA)    PCI number (NVMe)       USB number
-BRANDS = {"Samsung":       (r"samsung|^mz[a-z\d-]{5}",          {"002538"},                        {"144d"},                {"04e8"}),
+BRANDS = {"Samsung":       (r"samsung|^mz[a-z\d-]{5}",          {"002538", "0024e9", "0000f0"},    {"144d"},                {"04e8"}),
           "Crucial":       (r"crucial|^ct\d+[a-z]|micron",      {"00a075"},                        {"c0a9", "1344"},        {"0634"}),
-          "WD / SanDisk":  (r"^wdc?\b|western|sandisk",         {"0014ee", "001b44"},              {"15b7"},                {"1058", "0781"}),
+          "WD / SanDisk":  (r"^wdc?(?![a-z])|^wds\d|western|sandisk", {"0014ee", "001b44", "001e82", "000cca", "0090a9"}, {"15b7", "1b96", "1c58", "101c"}, {"1058", "0781"}),
           "Kingston":      (r"kingston",                        {"0026b7"},                        {"2646"},                {"0951", "13fe"}),
           "Intel":         (r"^intel",                          {"5cd2e4", "001517"},              {"8086", "025e"},        set()),
-          "Seagate":       (r"seagate|^st\d{3,}",               {"000c50"},                        {"1bb1"},                {"0bc2"}),
+          "Seagate":       (r"seagate|^st\d{3,}",               {"000c50", "0004cf", "002037", "0014c3"}, {"1bb1"},                {"0bc2"}),
           "SK hynix":      (r"hynix",                           {"ace42e"},                        {"1c5c"},                {"152e"}),
-          "Kioxia":        (r"kioxia|toshiba",                  {"8ce38e", "000039", "00080d"},    {"1e0f", "1179"},        {"0930", "30de"})}
-READERS = {"058f", "05e3", "14cd", "1908", "abcd", "ffff", "048d", "1e3d", "090c", "1f75", "8644", "aaaa", "1221", "3538", "349c"}      # chips of card readers and of cheap memories
+          "Kioxia":        (r"kioxia|toshiba",                  {"8ce38e", "000039", "00080d"},    {"1e0f", "1179", "1b85"},        {"0930", "30de"})}
+# chips of card readers and of cheap memories. Not here: Genesys, Super Top and Innostor, that also make honest boxes for disks
+READERS = {"058f", "1908", "abcd", "ffff", "048d", "1e3d", "090c", "8644", "aaaa", "1221", "3538", "349c"}
+SAYS_SSD = re.compile(r"\bssd|nvme|solid.?state", re.I)
 VAGUE = re.compile(r"^(sata ?|usb ?\d?\.?\d? ?|external |portable |generic |mass |nvme |m\.?2 )*(ssd|disk|storage|storage device|flash disk|flash|device|sd/?mmc)?[ \d.tgb]*$", re.I)
 FAKE_SERIAL = re.compile(r"^(0*|(.)\2{7,}|0*1?2345678\w*|0123456789ABCDEF\w*|AA0{6,}\w{0,8}|(DD5641988\w+))$", re.I)
 
@@ -45,7 +48,7 @@ FAKE_SERIAL = re.compile(r"^(0*|(.)\2{7,}|0*1?2345678\w*|0123456789ABCDEF\w*|AA0
 # ---------------------------------------------------------------------------------------------------------------- what it says it is
 def card(d):
     """The papers of a disk: maker's number, serial, chip that connects it, speed of the cable and whether it knows what an SSD has to know."""
-    out = {"oui": "", "pci": "", "usbid": "", "serial": "", "link": 0, "trim": None}
+    out = {"oui": "", "pci": "", "usbid": "", "serial": "", "link": 0, "old": False, "trim": None}
     if LINUX:
         base = Path("/sys/block") / d["id"]
         props = dict(x.split("=", 1) for x in run(["udevadm", "info", "-q", "property", "-n", f"/dev/{d['id']}"], 10)[1].splitlines() if "=" in x)
@@ -56,6 +59,7 @@ def card(d):
         while len(here) > 12:
             if not out["usbid"] and os.path.isfile(f"{here}/idVendor"):
                 out["usbid"], out["link"] = read(f"{here}/idVendor").lower(), int(float(read(f"{here}/speed") or 0))
+                out["old"] = read(f"{here}/version").strip() in ("1.10", "2.00")      # a fast one plugged into a slow port says 2.10
             if not out["pci"] and d["bus"] == "nvme" and re.fullmatch(r"0x[0-9a-f]{4}", read(f"{here}/vendor")):
                 out["pci"] = read(f"{here}/vendor")[2:]
             here = os.path.dirname(here)
@@ -79,7 +83,9 @@ def card(d):
                     out["usbid"] = str(r.get("vendor_id") or "")[2:6].lower()
                     out["link"] = {"high_speed": 480, "super_speed": 5000}.get(str(r.get("device_speed")), 0)
     wwn = re.sub(r"^(naa\.|eui\.|0x)", "", wwn)
-    if re.fullmatch(r"5[0-9a-f]{15}", wwn):
+    if re.fullmatch(r"5?0*", wwn):
+        pass      # left empty at the factory: it says nothing
+    elif re.fullmatch(r"5[0-9a-f]{15}", wwn):
         out["oui"] = wwn[1:7]
     elif re.fullmatch(r"[0-9a-f]{16}|[0-9a-f]{32}", wwn) and d["bus"].lower() == "nvme":
         out["oui"] = wwn[:6]
@@ -113,36 +119,37 @@ def _windows_trim(n):
 
 
 def papers(d, c):
-    """What does not fit in what it says it is: (level, key, data). 3 is a proof, 2 a reason to doubt, 1 something to know, 0 a good sign."""
+    """What does not fit in what it says it is: (level, key, data). 3 is a proof, 2 a reason to doubt, 1 something to know, 0 a good sign.
+    Our list of makers is short: a number that is not in it makes us doubt, and never proves anything by itself."""
     out, name = [], d["name"].strip()
     brand = next((b for b, (how, *_) in BRANDS.items() if re.search(how, name, re.I)), "")
     _, ouis, pcis, usbs = BRANDS.get(brand, ("", set(), set(), set()))
     bus = d["bus"].lower()
     usb = d["usb"] or bus == "usb"
     if brand and bus == "nvme" and c["pci"]:
-        out.append((0, "gn.pci.ok", {"name": brand}) if c["pci"] in pcis else (3, "gn.pci.bad", {"name": brand}))
+        out.append((0, "gn.pci.ok", {"name": brand}) if c["pci"] in pcis else (2, "gn.oui.bad", {"name": brand}))
     elif brand and c["oui"] and bus in ("sata", "ata"):
-        out.append((0, "gn.oui.ok", {"name": brand}) if c["oui"] in ouis else (3, "gn.oui.bad", {"name": brand}))
+        out.append((0, "gn.oui.ok", {"name": brand}) if c["oui"] in ouis else (2, "gn.oui.bad", {"name": brand}))
     elif brand and bus in ("sata", "ata") and not c["oui"] and not MAC and d["ssd"]:
         out.append((2, "gn.oui.none", {"name": brand}))
     if usb and brand and c["usbid"]:
-        out.append((0, "gn.usb.ok", {"name": brand}) if c["usbid"] in usbs else (3, "gn.usb.reader", {"name": brand}) if c["usbid"] in READERS else (1, "gn.usb.box", {"name": brand}))
+        out.append((0, "gn.usb.ok", {"name": brand}) if c["usbid"] in usbs else (2, "gn.usb.reader", {"name": brand}) if c["usbid"] in READERS else (1, "gn.usb.box", {"name": brand}))
     elif usb and c["usbid"] in READERS:
         out.append((2, "gn.reader", {}))
     if not name or VAGUE.match(name):
         out.append((1, "gn.noname", {}))
     if c["serial"] and FAKE_SERIAL.match(c["serial"].strip()):
-        out.append((2, "gn.serial", {"name": c["serial"].strip()[:24]}))
-    if usb and d["size"] >= 9.5e12:
+        out.append((1 if usb and c["usbid"] not in READERS else 2, "gn.serial", {"name": c["serial"].strip()[:24]}))      # many honest boxes bring one like that
+    if usb and d["size"] >= 9.5e12 and (SAYS_SSD.search(name) or VAGUE.match(name) or c["usbid"] in READERS):
         out.append((2, "gn.toobig", {}))      # nobody sells yet a pocket SSD of 10 TB
-    if usb and c["link"] and c["link"] <= 480 and d["size"] >= 400e9:
+    if usb and c["old"] and SAYS_SSD.search(name) and d["size"] >= 400e9:
         out.append((2, "gn.slowlink", {}))
     if bus in ("sata", "ata", "nvme") and c["trim"] is False and d["ssd"]:
         out.append((2, "gn.notrim", {}))
-    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(tb|gb)\b", name, re.I)
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(tb|gb)\b(?!/s)", name, re.I)
     if m:
         said = float(m[1].replace(",", ".")) * (1e12 if m[2].lower() == "tb" else 1e9)
-        if not 0.85 < d["size"] / said < 1.12:
+        if said >= 16e9 and not 0.85 < d["size"] / said < 1.12:      # less than that is the fast part of a mixed disk, or the speed of the cable
             out.append((3, "gn.othersize", {"name": m[0], "size": d["size"]}))
     return brand, out
 
@@ -213,9 +220,10 @@ class Both(disks.Raw):
 def feel(ctx, folder):
     """Writing and reading: long and in small pieces out of order."""
     f, size = folder / f".kernice-{secrets.token_hex(4)}.tmp", 128 * MB
-    data = os.urandom(MB)
-    r = Both(str(f), size)
+    data, over = os.urandom(MB), core.litter(f)
+    r = None
     try:
+        r = Both(str(f), size)
         ctx.say("dk.writing")
         wrote = 0
         for n in range(128):
@@ -235,24 +243,35 @@ def feel(ctx, folder):
             puts.append(r.write(random.randrange(size // 4096) * 4096, data[:4096], 4096))
         ctx.bar(0.95)
     finally:
-        r.close()
-        with contextlib.suppress(OSError):
-            f.unlink()
+        if r:
+            r.close()
+        over()
     return {"write": round(size / max(wrote, 1e-6) / 1e6), "read": round(size / sum(took) / 1e6), "in": round(len(jumps) / sum(jumps)), "out": round(len(puts) / sum(puts))}
 
 
-def behaviour(f, c):
-    """What those numbers say. The limits are wide on purpose: a slow but honest SSD is above them, a memory card is not."""
+def behaviour(f, c, d):
+    """What those numbers say. The limits are wide on purpose: a slow but honest SSD is above them, a memory card is not. Even so, being slow
+    is a reason to doubt and never a proof: a worn SSD, or a full one, is slow too. A USB stick and a disk
+    that turns are not a fraud: only if they say they are an SSD."""
+    says = d["ssd"] or bool(SAYS_SSD.search(d["name"]))
+    if f["in"] < 450 and not says and c["usbid"] not in READERS:      # an arm that moves: no memory is that slow at reading
+        return [(1, "gn.turns", {"n": f["in"]}), (1, "gn.notssd", {})]
     if f["in"] < 1300 and f["out"] < 700:
-        return [(3 if f["out"] < 350 and f["read"] < 110 else 2, "gn.card", {"n": f["in"], "m": f["out"]})]
+        if not says:
+            return [(2 if d["size"] >= 400e9 or c["usbid"] in READERS else 1, "gn.card", {"n": f["in"], "m": f["out"]}), (1, "gn.notssd", {})]
+        return [(2, "gn.card", {"n": f["in"], "m": f["out"]})]
     if c["link"] and c["link"] <= 480:
         return [(1, "gn.cable", {})]
     return [(0, "gn.feels", {"n": f["in"], "m": f["out"]})] if f["in"] > 3000 and f["out"] > 3000 else [(1, "gn.tired", {"n": f["in"], "m": f["out"]})]
 
 
 def verdict(signs):
-    top = max([s[0] for s in signs] or [1])
-    return "fake" if top == 3 else "doubt" if top == 2 else "fine" if any(s[0] == 0 for s in signs) else "unknown"
+    """«Fake» makes somebody claim their money back: it takes a proof, or the wrong maker and something else that does not fit, or the two things
+    that a memory card in a box has: the chip of a card reader and the speed of a card."""
+    keys, doubts = {s[1] for s in signs}, sum(s[0] == 2 for s in signs)
+    if any(s[0] == 3 for s in signs) or doubts > 1 and keys & {"gn.oui.bad", "gn.usb.reader"} or {(2, "gn.reader"), (2, "gn.card")} <= {s[:2] for s in signs}:
+        return "fake"
+    return "doubt" if doubts else "disk" if "gn.turns" in keys else "fine" if any(s[0] == 0 for s in signs) else "unknown"
 
 
 @action("genuine_look", "user")
@@ -270,7 +289,7 @@ def look(ctx, args):
     elif where:
         try:
             f = feel(ctx, where[1])
-            signs += behaviour(f, c)
+            signs += behaviour(f, c, d)
         except OSError as e:
             ctx.raw(e)
     else:
@@ -296,8 +315,9 @@ def spread(ctx, folder, free):
     system does not let us reserve the space."""
     size = (free - max(512 * MB, free // 50)) // MB * MB
     f, seed = folder / f".kernice-{secrets.token_hex(4)}.tmp", secrets.token_bytes(16)
-    r = Both(str(f), size)
+    r, over = None, core.litter(f)
     try:
+        r = Both(str(f), size)
         if not r.reserve():
             return None
         total = size // MB
@@ -316,9 +336,9 @@ def spread(ctx, folder, free):
             ctx.bar(0.5 + 0.5 * i / len(spots))
         return {"checked": size, "lost": good.count(False), "of": len(spots), "holds": round(size * good.count(True) / len(spots))}
     finally:
-        r.close()
-        with contextlib.suppress(OSError):
-            f.unlink()
+        if r:
+            r.close()
+        over()
 
 
 def fill(ctx, folder, free):
@@ -326,6 +346,7 @@ def fill(ctx, folder, free):
     size = (free - max(512 * MB, free // 50)) // MB
     seed, chunk, made, lost, done, tell = secrets.token_bytes(16), 1024, [], 0, 0, 0
     box = folder / f".kernice-{secrets.token_hex(4)}"
+    over = core.litter(box)
     box.mkdir(mode=0o700)
 
     def back(which):
@@ -377,7 +398,7 @@ def fill(ctx, folder, free):
                     break
         return {"checked": done * MB, "lost": lost, "of": done, "holds": None if lost else done * MB}
     finally:
-        shutil.rmtree(box, ignore_errors=True)
+        over()
 
 
 def _size(ctx, args):

@@ -20,6 +20,7 @@ if WIN:
     from ctypes import wintypes as w
 
 HOT = {"cpu": 88, "gpu": 87, "disk": 60, "battery": 50, "board": 80, "other": 90}      # from here on, it is too much for that part
+HOT_SSD = 75      # it works well where a disk that turns suffers
 _last, _held = {}, threading.Lock()
 
 
@@ -49,13 +50,14 @@ def _linux_heat():
         chip = read(h / "name")
         part = "cpu" if chip in CPU_CHIPS else "gpu" if chip in GPU_CHIPS else "disk" if chip in ("nvme", "drivetemp") else "battery" if chip.startswith("BAT") else "board" if chip in ("acpitz", "pch_skylake") or "pch" in chip else "other"
         name = read(h / "device/model") if part == "disk" else ""
+        top = HOT_SSD if part == "disk" and (chip == "nvme" or any(_num(f) == 0 for f in h.glob("device/block/*/queue/rotational"))) else HOT[part]
         rows = []
         for f in h.glob("temp*_input"):
             v, base = _num(f), str(f)[:-6]
             if v is None or not 1000 < v < 150000:      # a sensor that is not connected says 0, -128 or 127.5
                 continue
             crit = _num(base + "_crit") or _num(base + "_max") or 0
-            rows.append({"part": part, "name": name or read(base + "_label") or chip, "c": round(v / 1000), "max": crit // 1000 if 40000 < crit < 130000 else HOT[part] + 10})
+            rows.append({"part": part, "name": name or read(base + "_label") or chip, "c": round(v / 1000), "max": crit // 1000 if 40000 < crit < 130000 else top + 10, "hot": top})
         if part in ("cpu", "gpu", "disk") and rows:
             rows = [max(rows, key=lambda r: r["c"])]      # the hottest core is the one that counts
         temps += rows
@@ -226,8 +228,9 @@ def _mac():
     t = run(["ioreg", "-rn", "AppleSmartBattery"], 10)[1]
     val = lambda k: next((int(x) for x in re.findall(rf'"{k}" = (\d+)', t)), None)     # noqa: E731
     if val("DesignCapacity"):
-        full = val("AppleRawMaxCapacity") or val("NominalChargeCapacity") or 0
-        out["battery"] = {"pct": val("CurrentCapacity"), "charging": '"ExternalConnected" = Yes' in t, "health": min(100, round(full * 100 / val("DesignCapacity"))) if full else None, "cycles": val("CycleCount"), "watts": None}
+        most = val("MaxCapacity") or 100       # 100 in the new ones, where all of it goes in percent; in the older ones, mAh
+        full = val("AppleRawMaxCapacity") or val("NominalChargeCapacity") or (most if most > 100 else 0)
+        out["battery"] = {"pct": min(100, round((val("CurrentCapacity") or 0) * 100 / most)), "charging": '"ExternalConnected" = Yes' in t, "health": min(100, round(full * 100 / val("DesignCapacity"))) if full else None, "cycles": val("CycleCount"), "watts": None}
         if val("Temperature"):
             out["temps"].append({"part": "battery", "name": "", "c": round(val("Temperature") / 100), "max": 60})
     down = up = 0
@@ -256,7 +259,8 @@ def live():
         with contextlib.suppress(OSError, ValueError, IndexError, KeyError, AttributeError):
             out.update(_windows() if WIN else _mac() if MAC else _linux())
         for t in out["temps"]:
-            t["state"] = "hot" if t["c"] >= min(HOT[t["part"]], t["max"]) else "warm" if t["c"] >= min(HOT[t["part"]], t["max"]) - 12 else "ok"
+            top = min(t.pop("hot", HOT[t["part"]]), t["max"])
+            t["state"] = "hot" if t["c"] >= top else "warm" if t["c"] >= top - 12 else "ok"
         out["mem"] = memory.usage()
         return out
 

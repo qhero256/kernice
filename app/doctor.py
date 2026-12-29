@@ -204,7 +204,8 @@ def judge(got):
         for w in d.get("why") or []:
             say("disk", "bad" if d["state"] == "bad" else "watch", "dr.disk", ("do.backup", "go.disks"), name=d["name"], why={"key": w["k"], "a": w.get("a", {})})
     if many("disk"):
-        say("disk", "watch", "dr.disklog", ("do.backup", "go.disks", "do.cable"), n=many("disk"))
+        carried = got.get("battery") or {}          # in a laptop there is no cable to change
+        say("disk", "watch", "dr.disklog", ("do.backup", "go.disks", *(() if carried.get("there") or carried.get("laptop") else ("do.cable",))), n=many("disk"))
     # graphics
     if many("gpu"):
         say("gpu", "bad" if many("gpu") > 5 else "watch", "dr.gpulog", ("go.drivers", "do.heat"), n=many("gpu"))
@@ -215,7 +216,9 @@ def judge(got):
     if many("cut", kinds=("button",)):
         say("system", "watch", "dr.button", ("go.repair",), n=many("cut", kinds=("button",)))
     b = got.get("battery") or {}
-    if not b.get("there"):
+    if not b.get("there") and b.get("laptop"):
+        say("battery", "watch", "bt.gone", ("do.refit",))
+    elif not b.get("there"):
         parts.pop("battery")
     elif (b.get("health") or 100) < 50:
         say("battery", "bad", "dr.battery", ("do.battery",), n=b["health"])

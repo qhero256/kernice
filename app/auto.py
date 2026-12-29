@@ -11,6 +11,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -89,7 +90,8 @@ if [ ! -e watch ]; then
   while read -r k v _; do
     case $k in MemTotal:) total=$v ;; MemAvailable:) free=$v; break ;; esac
   done < /proc/meminfo
-  [ -n "$touched" ] || [ "$boot" != "$was" ] || [ "$(date +%s)" -ge "${next:-0}" ] || [ $((free * 100)) -lt $((total * ${low:-0})) ] || exit 0
+  now=$(date +%s)
+  [ -n "$touched" ] || [ "$boot" != "$was" ] || [ "$now" -ge "${next:-0}" ] || [ "${next:-0}" -gt $((now + 4000)) ] || [ $((free * 100)) -lt $((total * ${low:-0})) ] || exit 0
 fi
 """
 UNIT = """[Unit]
@@ -155,10 +157,14 @@ def _schedule(uid, folder, sid):
     name = pwd.getpwuid(uid).pw_name
     look = STATE / "look.sh"
     save(look, LOOK + "exec " + " ".join(f"'{c}'" for c in _command()) + "\n")
-    rows = [("root", "", str(STATE))] + ([("user", f"User={name}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus\n", folder)] if uid else [])
+    data = os.path.dirname(folder) if uid and folder != os.path.join(pwd.getpwuid(uid).pw_dir, ".local/share/kernice") else ""      # somebody who keeps their things elsewhere
+
+    def quote(text):
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+    rows = [("root", "", str(STATE))] + ([("user", f"User={name}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus\n" + (f"Environment={quote('XDG_DATA_HOME=' + data)}\n" if data else ""), folder)] if uid else [])
     if os.path.isdir("/run/systemd/system"):
         for side, user, at in rows:
-            quoted = '"' + at.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+            quoted = quote(at).replace("$", "$$")
             (UNITS / f"kernice-{side}.service").write_text(UNIT.format(who=side, user=user, look=look, folder=quoted, side=side))
             (UNITS / f"kernice-{side}.timer").write_text(TIMER.format(who=side))
         run(["systemctl", "daemon-reload"], 30)
@@ -166,9 +172,15 @@ def _schedule(uid, folder, sid):
             if not ok(["systemctl", "enable", "--now", f"kernice-{side}.timer"], 30):
                 raise Refused("err.failed", why="systemctl enable")
     elif CRON.parent.is_dir():
-        CRON.write_text("".join(f"*/2 * * * * {'root' if side == 'root' else name} /bin/sh {look} '{at}' {side}\n" for side, _, at in rows if "'" not in at and "%" not in at))
+        if any("\n" in at for _, _, at in rows):
+            raise Refused("err.nosched")
+        CRON.write_text("".join(_cron("root" if side == "root" else name, look, at, side, data if side == "user" else "") for side, _, at in rows))
     else:
         raise Refused("err.nosched")
+
+
+def _cron(who, look, at, side, data=""):
+    return f"*/2 * * * * {who} {f'XDG_DATA_HOME={shlex.quote(data)} ' if data else ''}/bin/sh {look} {shlex.quote(at)} {side}\n".replace("%", "\\%")       # for cron, a % is the end of the line
 
 
 def _unschedule():
@@ -356,11 +368,16 @@ def _tick(data, side, folder):
     mem, t, now = load(f, {}), time.time(), {}
     rules = [r for r in map(rule, data.get("rules", [])) if r and r["on"] and side in DO[r["do"]]]
     marks, lasting = mem.setdefault("rules", {}), mem.setdefault("lasting", {})
+    for m, k in [(m, "last") for m in marks.values()] + [(mem, k) for k in ("hour", "tidy")]:
+        if m.get(k, 0) > t + MIN:
+            m[k] = 0        # written with the hour wrong: nothing waits for a day that is years away
     if not root_busy():
         for r in rules:
             m = marks.setdefault(r["id"], {})
             try:
                 if r["when"] in ("day", "week", "month"):
+                    if t < core.BORN:
+                        continue        # the PC does not know what day it is yet
                     if "last" not in m:
                         m["last"] = t - {"day": DAY, "week": 7 * DAY, "month": 30 * DAY}[r["when"]] + 13 * HOUR   # the first time, in an hour: not while the PC is starting
                     if due(r, m["last"], t):
@@ -405,8 +422,8 @@ def _tick(data, side, folder):
         (folder / "boot").write_text(core.read("/proc/sys/kernel/random/boot_id") + "\n")
         waits = [m["last"] + m["wait"] for m in marks.values() if m.get("wait") and m.get("last")]
         low = [r for r in rules if r["when"] == "ram"]
-        blocked = bool(low) and any(w > time.time() for w in waits)
-        (folder / "low").write_text(f"{0 if blocked else max([r['value'] for r in low] or [0])}\n")
+        still = [r["value"] for r in low if marks.get(r["id"], {}).get("last", 0) + marks.get(r["id"], {}).get("wait", 0) <= time.time()]       # the ones that are not waiting
+        (folder / "low").write_text(f"{max(still or [0])}\n")
         (folder / "next").write_text(f"{int(min([time.time() + (10 * MIN if side == 'user' and core.settings().get('battery_tell') else HOUR), *[w for w in waits if w > time.time()]]))}\n")
 
 
@@ -428,11 +445,18 @@ def _chores(side, mem, data, t):
         except Exception as e:      # one that fails does not stop the others, and it is written down
             said(mem, "chores", "err.failed", why=f"{type(e).__name__}: {e}"[:160])
             return None
+    core.leftovers(one)
     if side == "root":
         mem["least"] = min(mem.get("least") or 1 << 60, memory.usage()["used"])
         if new or hour:
             import clock
             one(clock.tick)
+        if (STATE / "disk-boot-at.json").exists():
+            import disks
+            one(disks.settle)
+        if new and WIN and (STATE / "offline.json").exists():
+            import offline
+            one(offline.past)
         limit = load(STATE / "battery.json", {})
         if limit.get("back") or (new or hour) and limit.get("limit", 100) < 100:
             import battery
@@ -594,10 +618,8 @@ def saver(group="save"):
             j.add(group, "cmd", {"at": "profile", "back": ["powerprofilesctl", "set", old], "may_fail": True}, group)
             run(["powerprofilesctl", "set", "power-saver"], 10)
     elif MAC:
-        old = re.search(r"^Battery Power:.*?lowpowermode\s+(\d)", run(["pmset", "-g", "custom"], 10)[1], re.S | re.M)
-        if old and old[1] == "0":
-            j.add(group, "cmd", {"at": "lowpower", "back": ["pmset", "-b", "lowpowermode", "0"]}, group)
-            run(["pmset", "-b", "lowpowermode", "1"], 10)
+        from tweaks import pmset
+        pmset(group, group, [("powermode", "1"), ("lowpowermode", "1")], "b")
     elif WIN:
         plan = "a1841308-3541-4fab-bc81-f71556f20b4a"
         now = re.search(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", run(["powercfg", "/getactivescheme"], 15)[1], re.I)
@@ -616,8 +638,21 @@ def notify(key, lang, **a):
 $x=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
 $t=$x.GetElementsByTagName('text'); [void]$t.Item(0).AppendChild($x.CreateTextNode('Kernice')); [void]$t.Item(1).AppendChild($x.CreateTextNode($env:K_WORDS))
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Qhero.Kernice').Show([Windows.UI.Notifications.ToastNotification]::new($x))""", 30, K_WORDS=words)
-    elif tool("notify-send"):
-        run(["notify-send", "-a", "Kernice", "-i", "kernice", "Kernice", words], 15)
+    else:
+        _tell(words)
+
+
+def _tell(words):
+    """A notice in Linux, asked to the desktop itself: «notify-send» is not in every PC. Without a session there is nobody to tell."""
+    import bus
+    notes = "org.freedesktop.Notifications"
+    with contextlib.suppress(OSError):
+        b = bus.Bus(timeout=3)
+        with contextlib.closing(b.sock):
+            ask = lambda member, sig="", args=(): b.call(member, sig, args, notes, "/" + notes.replace(".", "/"), notes)
+            if "body-markup" in ask("GetCapabilities")[0]:
+                words = escape(words)      # «Tom & Jerry»
+            ask("Notify", "susssasa{sv}i", ["Kernice", 0, "kernice", "Kernice", words, [], {}, -1])
 
 
 # --------------------------------------------------------------------------------------------------- what was changed, and putting it back
@@ -641,7 +676,11 @@ def history():
 
 def _undo(args):
     ids = [str(i) for i in args.get("ids", [])]
-    done, failed = journal().undo(ids=ids) if ids else ([], [])
+    j = journal()
+    was = {r["group"] for r in j.rows() if r["id"] in ids}
+    done, failed = j.undo(ids=ids) if ids else ([], [])
+    for group in was - {r["group"] for r in j.rows()}:
+        _forget(f"{group}.json" for group in {group} & {"mode", "battery"})     # nothing of it is left: it is not put again by itself
     return {"undone": len(done), "failed": failed}
 
 
@@ -663,18 +702,22 @@ def _in_root(args):
 needs_root("undo", _in_root)
 
 
-def _forget():
+def _forget(names=("mode.json", "battery.json", "paused.json", "keep.json")):
     """The notes of what was on. The journal has already put back what they did."""
     folder = STATE if is_admin() else USER
-    for name in ("mode.json", "battery.json", "paused.json", "keep.json"):
+    for name in names:
         with contextlib.suppress(OSError):
             (folder / name).unlink()
 
 
 def _restore(ctx, args):
     """Everything as it was before Kernice, the last change first. What the person asked to take out of the PC comes back only if they say so."""
+    core.leftovers()
     j = journal()
-    rows = [r["id"] for r in j.all() if args.get("remove") or r["group"] not in ("remove", "stuck")]
+    rows = [r["id"] for r in j.rows() if args.get("remove") or r["group"] not in ("remove", "stuck")]
+    if any(r["kind"] == "appx" for r in j.rows()):
+        import debloat
+        debloat.SHOP = False
     done, failed = [], []
     for n, i in enumerate(reversed(rows)):
         a, b = j.undo(ids=[i])
@@ -689,7 +732,10 @@ def _restore_root(ctx, args):
     ctx.say("un.auto")
     stop()
     ctx.say("un.back")
-    return _restore(ctx, args)
+    r = _restore(ctx, args)
+    if not any(f["group"] == "disk" for f in r["failed"]):
+        _forget(("disk-boot.json", "disk-boot-at.json", "disk-said.json"))
+    return r
 
 
 @action("restore", "user")
@@ -697,7 +743,7 @@ def _restore_user(ctx, args):
     import games
     _set_user(ctx, {"on": False})
     games.rescue()
-    memory.awake_all() if LINUX else memory.wake(list(memory.SLEPT))
+    memory.awake_all()
     import power
     import shield
     ctx.say("un.back")

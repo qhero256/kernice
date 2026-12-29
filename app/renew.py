@@ -101,11 +101,11 @@ def look(ctx, _args):
 
 
 # ------------------------------------------------------------------------------------------------------------- the same pieces again
-def _changed_debian(ctx):
+def _changed_debian(ctx, names=()):
     """The files of the system that are not as they came: (package names). Those of configuration are of the person and do not count."""
     ctx.say("rn.comparing")
     bad = set()
-    for line in run(["dpkg", "--verify"], 3000)[1].splitlines():
+    for line in run(["dpkg", "--verify", *names], 3000)[1].splitlines():
         m = re.match(r"^(?:missing|[?5.]{9})\s+(c\s+)?(/.*?)(?: \(.*\))?$", line)
         if m and not m[1] and not m[2].startswith(("/usr/share/doc/", "/usr/share/man/", "/usr/share/locale/", "/usr/share/info/", "/var/")):
             bad.add(m[2])
@@ -116,32 +116,35 @@ def _changed_debian(ctx):
     return sorted(p for p in owners if re.fullmatch(r"[a-z0-9][a-z0-9+.-]+(:[a-z0-9]+)?", p))
 
 
-def _changed_rpm(ctx):
+def _changed_rpm(ctx, names=()):
     ctx.say("rn.comparing")
-    bad = [m[2] for m in re.finditer(r"^(?:missing  |[S.?][M.?][5?.]\S{6})\s+([cdglr])?\s*(/\S.*)$", run(["rpm", "-Va", "--nomtime", "--noconfig"], 3000)[1], re.M) if not m[1] and ("missing" in m[0] or m[0][2] == "5")]
+    bad = [m[2] for m in re.finditer(r"^(?:missing  |[S.?][M.?][5?.]\S{6})\s+([cdglr])?\s*(/\S.*)$", run(["rpm", *(["-V", *names] if names else ["-Va"]), "--nomtime", "--noconfig"], 3000)[1], re.M) if not m[1] and ("missing" in m[0] or m[0][2] == "5")]
     return sorted({p for f in bad[:3000] for p in run(["rpm", "-qf", "--qf", "%{NAME}\\n", f], 30)[1].split() if re.fullmatch(r"[\w.+-]+", p)})
 
 
 def _pieces_linux(ctx):
-    names = _changed_debian(ctx) if tool("dpkg") else _changed_rpm(ctx)
+    """What decides is the files themselves, compared again: apt says that all went well even when it could not bring a piece."""
+    import parcels
+    changed = _changed_debian if tool("dpkg") else _changed_rpm
+    names = changed(ctx)
     ctx.bar(0.6)
     if not names:
         return {"pieces": 0}
     ctx.say("rn.putting", n=len(names))
     quiet = {"DEBIAN_FRONTEND": "noninteractive"}
     if tool("apt-get"):
-        base = ["apt-get", "install", "-y", "--reinstall", "--no-remove", "-o", "Dpkg::Options::=--force-confold"]
+        base = ["apt-get", *parcels.WAIT, "install", "-y", "--reinstall", "--no-remove", "-o", "Dpkg::Options::=--force-confold"]
+        run(["apt-get", *parcels.WAIT, "update", "-qq"], 600, env=quiet, line=ctx.line)
         code, out = run([*base, *names], 3000, env=quiet, line=ctx.line)
         if code:       # one that is no longer in the shop does not stop the rest
-            good = [n for n in names if not run([*base, n], 900, env=quiet)[0]]
-            if not good:
-                raise Refused("err.failed", why=out[-160:])
-            return {"pieces": len(good), "left": sorted(set(names) - set(good))[:20]}
-        return {"pieces": len(names)}
-    code, out = run(["dnf", "reinstall", "-y", *names], 3000, line=ctx.line)
-    if code:
+            code = all([run([*base, n], 900, env=quiet)[0] for n in names])
+    else:
+        code, out = run(["dnf", "reinstall", "-y", *names], 3000, line=ctx.line)
+    ctx.bar(0.9)
+    left = sorted(set(names) & set(changed(ctx, names)))
+    if code and len(left) == len(names):
         raise Refused("err.failed", why=out[-160:])
-    return {"pieces": len(names)}
+    return {"pieces": len(names) - len(left), "left": left}
 
 
 # ---------------------------------------------------------------------------------------------------------- the official copy on top
@@ -153,9 +156,12 @@ def fits(iso, pc):
         return "lang", ", ".join(iso["langs"]), pc["lang"]
     if pc["edition"] not in iso["editions"]:
         return "edition", ", ".join(FAMILY.get(e, e) for e in iso["editions"][:4]), pc["called"]
-    if iso["build"] < pc["build"]:
+    if BASE.get(iso["build"], iso["build"]) < BASE.get(pc["build"], pc["build"]):
         return "old", str(iso["build"]), str(pc["build"])
     return None
+
+
+BASE = {19042: 19041, 19043: 19041, 19044: 19041, 19045: 19041, 22631: 22621, 26200: 26100}      # the yearly versions that are the same one with a switch on: the copy says the number of the first
 
 
 def _open_iso(path):
@@ -196,8 +202,8 @@ def _again_windows(ctx, args):
         except Refused:
             ps("Dismount-DiskImage -ImagePath $env:K_P", 60, K_P=path)
             raise
-        # it asks and shows everything on its own window: what is on the PC stays, that is what «upgrade» means
-        subprocess.Popen([setup, "/auto", "upgrade", "/eula", "accept", "/dynamicupdate", "enable"], cwd=f"{letter}:\\")
+        # its own window asks everything: the conditions of Microsoft and what is kept are for the person to read and accept
+        subprocess.Popen([setup, "/dynamicupdate", "enable"], cwd=f"{letter}:\\")
         return {"opened": "setup"}
     import missing
     ctx.say("ms.down")
@@ -233,7 +239,7 @@ def _root(ctx, args):
             got = repair._repair("root", ctx, {"ids": ["files"]})
             if got["failed"]:
                 raise Refused(got["failed"][0]["key"], **got["failed"][0]["a"])
-            return {"pieces": -1}
+            return {"pieces": got["pieces"]}
         return _pieces_linux(ctx)
     return _again_windows(ctx, args) if WIN else _again_mac(ctx)
 

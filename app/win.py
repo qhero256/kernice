@@ -6,10 +6,11 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import re
 import winreg
 from ctypes import wintypes as w
 
-from core import journal, ps, run, undoes
+from core import journal, ps, psj, run, undoes
 
 k32, ntdll, psapi, adv = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("ntdll"), ctypes.WinDLL("psapi"), ctypes.WinDLL("advapi32", use_last_error=True)
 k32.OpenProcess.restype, k32.OpenProcess.argtypes = w.HANDLE, [w.DWORD, w.BOOL, w.DWORD]
@@ -86,6 +87,12 @@ def session():
     return s.value
 
 
+def desktop():
+    """Who has the desktop of this session open, by the number Windows gives to each person (SID)."""
+    rows = psj("Get-CimInstance Win32_Process -Filter \"Name='explorer.exe' AND SessionId=$env:K_S\" | Invoke-CimMethod -MethodName GetOwnerSid | Select-Object Sid", 30, K_S=str(session()))
+    return next((r["Sid"] for r in rows if re.fullmatch(r"S-1-5-21(-\d+){4}|S-1-12-1(-\d+){4}", str(r.get("Sid")))), None)
+
+
 def suspend(pid, sleep=True):
     with opened(pid, 0x0800) as h:
         return bool(h) and (ntdll.NtSuspendProcess if sleep else ntdll.NtResumeProcess)(h) == 0
@@ -132,7 +139,7 @@ def memory_list(command):
 
 
 # ------------------------------------------------------------------------------------------------------------------------ registry
-HIVES = {"HKCU": winreg.HKEY_CURRENT_USER, "HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCR": winreg.HKEY_CLASSES_ROOT}
+HIVES = {"HKCU": winreg.HKEY_CURRENT_USER, "HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCR": winreg.HKEY_CLASSES_ROOT, "HKU": winreg.HKEY_USERS}
 SZ, DWORD, BINARY = winreg.REG_SZ, winreg.REG_DWORD, winreg.REG_BINARY
 
 
@@ -148,6 +155,16 @@ def get(path, name, default=None):
             return winreg.QueryValueEx(k, name)[0]
     except OSError:
         return default
+
+
+def kind(path, name):
+    """The type a value has, or None."""
+    hive, sub = split(path)
+    try:
+        with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            return winreg.QueryValueEx(k, name)[1]
+    except OSError:
+        return None
 
 
 def subkeys(path, view=winreg.KEY_WOW64_64KEY):
@@ -242,8 +259,13 @@ def set_reg(key, path, name, value, kind=DWORD, group="boost"):
     row = {"at": f"{path}|{name}", "path": path, "name": name, "old": keep, "type": old_kind, "bin": isinstance(old, bytes), "new": value.hex() if isinstance(value, bytes) else value, "kind": kind}
     # The folder may be there because of an earlier change: whichever of them is undone last takes it out.
     made = _new(path) or next((r["data"]["made"] for r in journal().all() if r["kind"] == "reg" and r["data"].get("made") and (path + "\\").startswith(r["data"]["made"] + "\\")), None)
-    journal().add(key, "reg", {**row, "made": made} if made else row, group)
-    put(path, name, value, kind)
+    wrote = journal().add(key, "reg", {**row, "made": made} if made else row, group)
+    try:
+        put(path, name, value, kind)
+    except OSError:
+        if wrote:
+            journal().drop(wrote)       # Windows did not let it: nothing changed
+        raise
 
 
 def del_reg(key, path, name, group="boost"):
@@ -254,8 +276,12 @@ def del_reg(key, path, name, group="boost"):
             old, kind = winreg.QueryValueEx(k, name)
     except OSError:
         return
-    journal().add(key, "reg", {"at": f"{path}|{name}", "path": path, "name": name, "old": old.hex() if isinstance(old, bytes) else old, "type": kind, "bin": isinstance(old, bytes), "new": None, "kind": kind}, group)
-    drop(path, name)
+    wrote = journal().add(key, "reg", {"at": f"{path}|{name}", "path": path, "name": name, "old": old.hex() if isinstance(old, bytes) else old, "type": kind, "bin": isinstance(old, bytes), "new": None, "kind": kind}, group)
+    try:
+        drop(path, name)
+    finally:
+        if wrote and get(path, name) is not None:
+            journal().drop(wrote)       # Windows did not let it: nothing changed
 
 
 @undoes("reg")
@@ -278,6 +304,12 @@ def service(name):
     return get(f"{SERVICES}\\{name}", "Start")
 
 
+def next_start(path, to):
+    """Windows gives it that name the next time it starts, before anything opens it."""
+    k32.MoveFileExW.argtypes = [w.LPCWSTR, w.LPCWSTR, w.DWORD]
+    return bool(k32.MoveFileExW(str(path), str(to), 4))
+
+
 def running(name):
     return "RUNNING" in run(["sc", "query", name], 15)[1]
 
@@ -297,6 +329,8 @@ def set_service(key, name, start, group="boost"):
 
 @undoes("service")
 def _service(d):
+    if service(d["at"]) is None:        # its program is not here any more: there is nothing to put back
+        return
     code, out = run(["sc", "config", d["at"], "start=", d["old"]], 30)
     if code:
         raise OSError(out[-200:])
@@ -304,6 +338,19 @@ def _service(d):
         run(["sc", "start", d["at"]], 30)
     elif d["old"] == "disabled":
         run(["sc", "stop", d["at"]], 30)
+
+
+def owner(path):
+    """Whose a file or a folder is, as Windows writes it (S-1-5-32-544: the administrators). Empty if it is not known."""
+    adv, sid, box, text = ctypes.WinDLL("advapi32"), ctypes.c_void_p(), ctypes.c_void_p(), w.LPWSTR()
+    adv.GetNamedSecurityInfoW.argtypes = [w.LPCWSTR, ctypes.c_int, w.DWORD, *[ctypes.c_void_p] * 5]
+    adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(w.LPWSTR)]
+    if adv.GetNamedSecurityInfoW(str(path), 1, 1, ctypes.byref(sid), None, None, None, ctypes.byref(box)):
+        return ""
+    try:
+        return text.value if adv.ConvertSidToStringSidW(sid, ctypes.byref(text)) else ""
+    finally:
+        k32.LocalFree(ctypes.c_void_p(box.value))
 
 
 def restore_point():

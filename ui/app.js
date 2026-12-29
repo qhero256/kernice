@@ -6,16 +6,29 @@ const NAMES = { en: "English", es: "Español", pt: "Português", fr: "Français"
 let KEY = "", ME = {}, WORDS = {}, ENGLISH = {}, PAGE = 0;
 
 // ------------------------------------------------------------------------------------------------------------------- small tools
+/** In Arabic, each piece in our letters («98 °C», a path, the name of a program) is kept in its own order inside the line. */
+function bidi(text) {
+  if (document.documentElement.dir !== "rtl" || typeof text !== "string" || !/[A-Za-z°]/.test(text)) return text;
+  return text.replace(/(?:(?! · )[^\u0590-\u08ff\u2066-\u2069«»\n])+/g, (run) => {
+    const open = /[([]/.test(run), close = /[)\]]/.test(run), a = open && !close ? /[\s.,:;!?·—([]/ : /[\s.,:;!?·—]/, b = close && !open ? /[\s.,:;!?·—)\]]/ : /[\s.,:;!?·—]/;
+    let i = 0, j = run.length;
+    while (i < j && a.test(run[i])) i++;
+    while (j > i && b.test(run[j - 1])) j--;
+    if (run[j] === ":" && /(^|[^A-Za-z])[A-Z]$/.test(run.slice(i, j))) j++;      // a disk of Windows
+    const x = run.slice(i, j);
+    return /[A-Za-z°]/.test(x) ? `${run.slice(0, i)}\u2066${x}\u2069${run.slice(j)}` : run;
+  });
+}
 function h(tag, more = {}, ...inside) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(more)) {
     if (v === undefined || v === null || v === false) continue;
-    if (k === "text") e.textContent = v;
+    if (k === "text") e.textContent = bidi(v);
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (k in e && typeof v !== "string") e[k] = v;
     else e.setAttribute(k, v === true ? "" : v);
   }
-  e.append(...inside.flat(3).filter((x) => x !== undefined && x !== null && x !== false));
+  e.append(...inside.flat(3).filter((x) => x !== undefined && x !== null && x !== false).map(bidi));
   return e;
 }
 const SIZES = new Set(["size", "free", "need", "have", "best"]);
@@ -40,7 +53,7 @@ function day(x, hour) {
   const d = typeof x === "number" ? new Date(x * 1000) : new Date(`${x}T12:00:00`);
   return isNaN(d) ? String(x || "") : d.toLocaleString(ME.lang, hour ? { dateStyle: "medium", timeStyle: "short" } : { dateStyle: "medium" });
 }
-class Fail extends Error { constructor(key, a) { super(t(key, a)); this.key = key; } }
+class Fail extends Error { constructor(key, a) { super(t(key, a)); this.key = key; this.a = a; } }
 async function api(path, body = {}) {
   let r;
   try { r = await fetch(`/api/${path}`, { method: "POST", headers: { "X-Kernice": KEY, "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: path === "bye" }); } catch { throw new Fail("err.gone"); }
@@ -59,7 +72,7 @@ const btn = (text, onclick, cls = "") => h("button", { class: `btn ${cls}`, type
   const b = ev.currentTarget;
   if (b.classList.contains("act") && document.body.classList.contains("busy")) return toast(t("err.busy"), true);
   b.disabled = true;
-  try { await onclick(ev); } catch (e) { oops(e); } finally { b.disabled = false; }
+  try { await onclick(ev); } catch (e) { oops(e); } finally { b.disabled = false; if (document.activeElement === document.body && b.isConnected) b.focus(); }
 } });
 function sw(on, label, change) {
   const b = h("button", { class: "sw", type: "button", role: "switch", "aria-checked": String(on), "aria-label": label, onclick: async () => {
@@ -71,9 +84,9 @@ function sw(on, label, change) {
   return b;
 }
 /** Rows with a box to tick: .chosen() gives the ones that are ticked. */
-function boxes(rows, view, changed) {
+function boxes(rows, view, only) {     // only: one at a time
   const all = rows.map((r) => {
-    const v = view(r), box = h("input", { type: "checkbox", checked: !!v.on, onchange: () => changed && changed() });
+    const v = view(r), box = h("input", { type: "checkbox", checked: !!v.on, onchange: () => only && box.checked && all.forEach((x) => { if (x.box !== box) x.box.checked = false; }) });
     return { r, box, line: h("label", { class: "row" }, box, h("span", { class: "grow" }, h("b", { text: v.name }), v.sub && h("span", { text: v.sub })), v.tag, v.right && h("span", { class: "num dim", text: v.right })) };
   });
   const e = h("div", { class: "rows" }, all.map((x) => x.line));
@@ -106,7 +119,7 @@ function choice(list, now, change, label) {
 async function pickPath(kind) {
   const { paths, type } = await api("choose", { kind });
   if (!type) return paths;
-  const i = h("input", { type: "text", class: "field", style: "width:100%", placeholder: ME.os === "windows" ? "C:\\…" : "/…" });
+  const i = h("input", { type: "text", class: "field", style: "width:100%", "aria-label": t("ui.path"), placeholder: ME.os === "windows" ? "C:\\…" : "/…" });
   return await ask({ title: t(kind === "folder" ? "ui.folder" : "ui.file"), body: [t("ui.path"), i], yes: t("ui.ok") }) && i.value.trim() ? [i.value.trim()] : [];
 }
 const spin = (text) => h("div", { class: "bar empty" }, h("span", { class: "wait" }), h("span", { text: text || t("ui.looking") }));
@@ -118,7 +131,7 @@ async function fill(place, load, draw) {
 }
 function ask({ title, body = [], yes, cls = "main", no }) {
   return new Promise((done) => {
-    const d = h("dialog", { "aria-label": title, onclose: () => { done(d.returnValue === "yes"); d.remove(); } }, h("h2", { text: title }), [body].flat().map((x) => typeof x === "string" ? h("p", { text: x }) : x),
+    const d = h("dialog", { "aria-label": title, onclose: () => { done(d.returnValue === "yes"); d.remove(); setTimeout(() => { if (document.activeElement === document.body) $("main").focus({ preventScroll: true }); }); } }, h("h2", { text: title }), [body].flat().map((x) => typeof x === "string" ? h("p", { text: x }) : x),
       h("div", { class: "bar" }, h("button", { class: "btn", type: "button", text: no || t("ui.cancel"), onclick: () => d.close("no") }), yes && h("button", { class: `btn ${cls}`, type: "button", text: yes, onclick: () => d.close("yes") })));
     document.body.append(d);
     d.showModal();
@@ -147,7 +160,7 @@ async function follow(id, { quiet = false, free = false, look = false, slow = fa
           return e.end || {};
         }
         if (on) on(e);
-        if (e.k) say.textContent = t(e.k, e.a);
+        if (e.k) say.textContent = bidi(t(e.k, e.a));
         if ("p" in e) i.style.width = `${e.p * 100}%`;
         if (e.raw) { more.hidden = false; log.append(`${e.raw}\n`); log.scrollTop = log.scrollHeight; }
       }
@@ -162,6 +175,8 @@ async function follow(id, { quiet = false, free = false, look = false, slow = fa
 const scan = (place, action, args, draw, how) => fill(place, () => job(action, args, { look: true, ...how }), draw);
 /** What could not be done, in words. */
 const failures = (rows, name) => rows && rows.length ? h("div", { class: "note bad" }, rows.map((f) => h("p", { text: `${name(f)}: ${f.key && has(f.key) ? t(f.key, f.a) : f.why || ""}` }))) : null;
+/** How many repairs ended: in green only if none failed. */
+const repaired = (n, failed, name) => [n || !(failed || []).length ? note(t("repair.done", { n }), (failed || []).length ? "warn" : "good") : "", failures(failed, name) || ""];
 const restartNote = () => h("p", { class: "note warn", text: t("ui.restart") });
 
 /** What a person calls a part of a disk. */
@@ -170,8 +185,8 @@ const shop = (g) => has(`shop.${g.shop}`) ? t(`shop.${g.shop}`) : g.shop;
 /** The name of something that was changed. */
 function called(r) {
   if (r.group === "boost" && r.key.startsWith("gpu:")) return t("ga.gpu.fast");
-  const k = r.group === "boost" ? `tw.${r.key}` : r.group === "repair" && !r.key.startsWith("rp.") ? `rp.${r.key}` : r.key;
-  return has(k) ? t(k) : r.key.startsWith("start:") ? r.key.slice(6).split("|").pop().replace(/\.desktop$/, "") : r.key;
+  const k = r.group === "boost" ? `tw.${r.key}` : r.group === "repair" && !has(r.key) ? `rp.${r.key}` : ["mode", "battery"].includes(r.group) ? `hi.${r.group}` : r.key;
+  return has(k) ? t(k) : r.key.startsWith("start:") ? r.key.slice(6).split("|").pop().replace(/\.desktop$/, "") : r.key.replace(/^wall:/, "");
 }
 
 // ------------------------------------------------------------------------------------------------------------------------ the core
@@ -184,11 +199,11 @@ function core(d) {
   return e;
 }
 /** Keeps the picture of the memory alive while it is being looked at. */
-function live(draw, every = 4000, path = "memory") {
+function live(draw, every = 4000, path = "memory", lost) {
   const page = PAGE;
   const go = async () => {
     if (page !== PAGE) return;
-    if (document.visibilityState === "visible") { try { const d = await api(path); if (page === PAGE) draw(d); } catch { /* the next one will */ } }
+    if (document.visibilityState === "visible") { try { const d = await api(path); if (page === PAGE) draw(d); lost = null; } catch (e) { if (page === PAGE && lost) lost(e); lost = null; } }
     setTimeout(go, every);
   };
   return go();
@@ -264,10 +279,15 @@ function everything() {
   return list;
 }
 /** What was written, in words. Chinese and Japanese do not put spaces between them, so they go two letters at a time. */
-const cut = (text) => plain(text).split(/[\s,.;:¿?¡!]+/).flatMap((w) => /[\u3040-\u30ff\u3400-\u9fff]/.test(w) && w.length > 2 ? [...w].slice(1).map((c, i) => [...w][i] + c) : w.length > 2 || /[^\u0000-\u024f]/.test(w) ? [w] : []);
+const SHORT = /^[\u0000-\u024f]{1,2}$/;
+function cut(text) {
+  const all = plain(text).split(/[\s,.;:¿?¡!]+/).filter(Boolean).flatMap((w) => /[\u3040-\u30ff\u3400-\u9fff]/.test(w) && w.length > 2 ? [...w].slice(1).map((c, i) => [...w][i] + c) : [w]), long = all.filter((w) => !SHORT.test(w));
+  return long.length ? long : all;
+}
 function search(text) {
   INDEX = INDEX || everything();
-  const near = (where, w) => where.includes(w) ? 1 : w.length > 5 && where.includes(w.slice(0, -2)) ? 0.7 : 0;
+  // “ip” or “7z” are words by themselves, and not a piece of “zip”.
+  const near = (where, w) => SHORT.test(w) ? Number(where.split(/[^\p{L}\p{N}]+/u).includes(w)) : where.includes(w) ? 1 : w.length > 5 && where.includes(w.slice(0, -2)) ? 0.7 : 0;
   // A word that is everywhere ("a", "my", "una") says nothing about what is wanted.
   const all = cut(text), rare = all.filter((w) => INDEX.filter((x) => near(x.one, w) || near(x.two, w)).length < INDEX.length / 5), words = rare.length ? rare : all;
   if (!words.length) return [];
@@ -333,10 +353,10 @@ PAGES.home = (main) => {
   const title = h("h1", { text: "Kernice" }), sub = h("p"), place = h("div"), plan = h("div"), said = h("div", { class: "alerts" }), result = h("div", { hidden: true });
   let bar = null, everything = false;
   live((d) => {
-    title.textContent = t("mem.now", { have: d.mem.used, size: d.mem.total });
+    title.textContent = bidi(t("mem.now", { have: d.mem.used, size: d.mem.total }));
     sub.textContent = t("home.text");
-    if (bar) bar = recore(bar, d); else place.append(bar = core(d));
-  });
+    if (bar) bar = recore(bar, d); else place.replaceChildren(bar = core(d));
+  }, undefined, undefined, (e) => place.replaceChildren(note(e.message, "bad")));
   const draw = () => fill(plan, () => Promise.all([api("plan", { all: everything }), api("auto")]), ([p, auto]) => {
     if (p.paused) return card(h("div", { class: "go" }, btn(t("home.resume"), async () => { await job("resume"); draw(); }, "main big act"), h("p", { text: t("home.paused") })));
     const boost = boxes(p.boost, (i) => ({ name: t(`tw.${i}`), sub: t(`tw.${i}.why`), on: true })), start = boxes(p.startup, (s) => ({ name: s.name, sub: t("home.nostart"), on: true, right: s.ram ? size(s.ram) : "" }));
@@ -360,12 +380,13 @@ PAGES.home = (main) => {
     h("section", {}, h("h2", { text: t("home.what") }), h("div", { class: "tiles small" }, Object.entries(TROUBLES).map(([w, to]) => tile(to, to, t(`w.${w}`))))));
   draw().then(() => news(said));
 };
+const report = () => api("open", { url: "https://qhero.net/contactanos/" }).catch(oops);
 PAGES.guide = (main, open) => {
   const topics = ["start", "fast", "games", "pc", "repair", "drivers", "net", "guard", "clean", "remove", "files", "auto", "back", "tiny", "console", "privacy"], first = topics.includes(open) ? open : "start";
   main.append(h("div", { class: "head" }, h("div", {}, h("h1", { text: t("nav.guide") }), h("p", { text: t("m.guide.s") }))), ...topics.map((k) => h("details", { class: "card", id: `gd-${k}`, open: k === first }, h("summary", { text: t(`gd.${k}`) }), t(`gd.${k}.text`).split("\n").map((x) => h("p", { text: x })))),
     h("p", { class: "dim" }, `Kernice ${ME.version} · © 2026 Qhero · GPL-3.0-or-later · `, h("a", { href: "https://github.com/qhero256/kernice", target: "_blank", rel: "noreferrer", text: "GitHub" }), " · ", h("a", { href: "https://github.com/qhero256/kernice/blob/main/LEGAL.md", target: "_blank", rel: "noreferrer", text: t("guide.legal") })),
-    h("div", {}, btn(t("guide.new"), async () => { const r = await api("new"); if (!r.new) return toast(t("guide.last")); if (await ask({ title: t("guide.there", { name: r.new }), body: t("guide.get"), yes: t("ui.more") })) api("open", { url: "https://github.com/qhero256/kernice/releases/latest" }); }, "small")));
-  if (first !== "start") requestAnimationFrame(() => $(`gd-${first}`).scrollIntoView());
+    h("div", {}, btn(t("guide.new"), async () => { const r = await api("new"); if (!r.new) return toast(t("guide.last")); if (await ask({ title: t("guide.there", { name: r.new }), body: t("guide.get"), yes: t("ui.more") })) api("open", { url: "https://github.com/qhero256/kernice/releases/latest" }); }, "small"), " ", btn(t("ui.report"), report, "small")));
+  if (first !== "start") requestAnimationFrame(() => $(`gd-${first}`)?.scrollIntoView());
 };
 
 // ------------------------------------------------------------------------------------------------------------------------- donations
@@ -388,9 +409,12 @@ function donate(all) {
 
 // ----------------------------------------------------------------------------------------------------------------------------- start
 function where() {
-  const [a, b] = decodeURIComponent(location.hash.slice(1)).split("/");
+  let to = location.hash.slice(1);
+  try { to = decodeURIComponent(to); } catch { /* written by hand */ }
+  const [a, b] = to.split("/");
+  if (a === "guide") return [a, b];
   for (const x of [b, a]) if (WHERE[x] && tabs(WHERE[x]).includes(x)) return [WHERE[x], x];
-  return a in MODULES || a === "guide" ? [a, b] : ["home"];
+  return a in MODULES ? [a, b] : ["home"];
 }
 function go() {
   const [module, tab] = where(), page = h("div", { class: "page" }), inside = MODULES[module] && WHERE[tab] ? tab : "";
@@ -441,7 +465,7 @@ async function start() {
   $("lang").addEventListener("change", async (e) => { await speak(e.target.value); api("keep", { lang: ME.lang }).catch(oops); go(); });
   $("theme").addEventListener("click", () => { const dark = ME.theme ? ME.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches; ME.theme = dark ? "light" : "dark"; paint(); api("keep", { theme: ME.theme }).catch(oops); });
   $("heart").addEventListener("click", () => donate(true));
-  $("report").addEventListener("click", () => api("open", { url: "https://qhero.net/contactanos/" }).catch(oops));
+  $("report").addEventListener("click", report);
   addEventListener("hashchange", () => { go(); $("main").focus({ preventScroll: true }); });
   finder();
   addEventListener("pagehide", () => { api("bye").catch(() => {}); });

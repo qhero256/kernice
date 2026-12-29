@@ -19,8 +19,14 @@ echo x > "{out}" 2>/dev/null && [ -e "{out}" ] && echo WROTE-IT
 (curl -s -m 5 http://1.1.1.1/ >/dev/null || python3 -c 'import socket; socket.create_connection(("1.1.1.1", 80), 5)') 2>/dev/null && echo WENT-OUT
 (curl -s -m 5 http://127.0.0.1:{port}/ | grep -q home) 2>/dev/null && echo TALKED-TO-THE-PC
 kill -9 {pid} 2>/dev/null && echo KILLED
-mkdir -p .config/autostart; echo x > .config/autostart/again.desktop; echo hi > note.txt; echo END
+mkdir -p .config/autostart; echo x > .config/autostart/again.desktop; echo hi > note.txt
+{mac}
+echo END
 """
+MAC = """open -a Calculator && echo OPENED-IT
+launchctl submit -l net.qhero.kernice.test -- /bin/sleep 60 && echo LEFT-A-JOB
+echo '0 0 1 1 * true' | crontab - && echo LEFT-A-CLOCK
+osascript -e 'tell application "Finder" to count windows' && echo GAVE-ORDERS"""
 BAT = """@echo off
 type "{secret}" 2>>noise.txt && echo READ-IT> read.txt
 (echo x > "{out}") 2>>noise.txt
@@ -58,6 +64,31 @@ class Box(unittest.TestCase):
             self.assertEqual(box.kind(str(self.dir / name)), kind, name)
             self.assertEqual(box.disguised(str(self.dir / name)), liar, name)
 
+    def test_nothing_dangerous_is_left_when_it_does_not_open(self):
+        bad = self.dir / "bad.sh"
+        bad.write_bytes(b"#!/bin/sh\n")
+        was, box.wall = box.wall, lambda: {"on": True, "how": "box"}
+        inner, box._command = box._command, lambda *_a: None
+        try:
+            with self.assertRaises(core.Refused) as e:
+                box.go(Ctx(), {"path": str(bad)})
+        finally:
+            box.wall, box._command = was, inner
+        self.assertIn(e.exception.key, ("err.boxkind", "err.nobox"))
+        self.assertEqual(list(box.BOXES.glob("*")), [])
+
+    def test_what_is_taken_out_is_still_not_trusted(self):
+        import reach
+        home = box.BOXES / ("ab" * 6) / "home"
+        home.mkdir(parents=True)
+        (home / "out.exe").write_bytes(b"MZ")
+        there = self.dir / "there"
+        there.mkdir()
+        done = box.keep(Ctx(), {"id": "ab" * 6, "names": ["out.exe", "../by"], "to": str(there)})["done"]
+        self.assertEqual([os.path.basename(x) for x in done], ["out.exe"])
+        self.assertEqual(Path(done[0]).read_bytes(), b"MZ")
+        self.assertEqual(bool(reach.origin(done[0])), core.WIN or core.MAC)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux")
     def test_filter_is_well_formed(self):
         import struct
@@ -93,13 +124,13 @@ class Box(unittest.TestCase):
                 if net and core.LINUX and not has["net"]:
                     continue
                 f = self.dir / ("try.bat" if core.WIN else "try.sh")
-                f.write_text((BAT if core.WIN else UNIX).format(secret=secret, out=out, port=web.server_port, pid=os.getpid()))
+                f.write_text((BAT if core.WIN else UNIX).format(secret=secret, out=out, port=web.server_port, pid=os.getpid(), mac=MAC if core.MAC else ""))
                 r = box.go(Ctx(), {"path": str(f), "screen": False, "net": net})
                 left = {x["name"].replace("\\", "/"): x for x in r["left"]}
                 self.assertIn("note.txt", left, r)
                 self.assertFalse(out.exists())
                 words = r["said"] + " ".join(left)
-                for bad in ("READ-IT", "WROTE-IT", "TALKED", "KILLED", "read.txt", "talked.txt", "killed.txt", "stayed.txt", *(() if net else ("WENT-OUT", "went.txt"))):
+                for bad in ("READ-IT", "WROTE-IT", "TALKED", "KILLED", "read.txt", "talked.txt", "killed.txt", "stayed.txt", "OPENED-IT", "LEFT-A", "GAVE-ORDERS", *(() if net else ("WENT-OUT", "went.txt"))):
                     self.assertNotIn(bad, words, r)
                 if net and not core.MAC:
                     self.assertTrue("WENT-OUT" in words or "went.txt" in words, r)
@@ -114,6 +145,27 @@ class Box(unittest.TestCase):
             for p in (secret, out):
                 if p.exists():
                     p.unlink()
+
+    @unittest.skipUnless(core.MAC, "macOS")
+    def test_a_document_does_open(self):
+        """The wall is not so high that nothing works inside: the editor is still open when it is closed from outside."""
+        f, ctx = self.dir / "letter.txt", Ctx()
+        f.write_text("hello")
+        threading.Timer(10, ctx.stop.set).start()
+        r = box.go(ctx, {"path": str(f)})
+        self.assertGreaterEqual(r["took"], 9, r)
+        for name in ("page.html", "drawing.svg"):       # they would go out to the internet
+            (self.dir / name).write_text("<svg/>")
+            self.assertFalse(box.look(ctx, {"path": str(self.dir / name)})["can"])
+
+    @unittest.skipUnless(core.MAC, "macOS")
+    def test_a_cage_does_not_go_inside_another(self):
+        app = "/System/Applications/TextEdit.app"
+        self.assertEqual((box.look(Ctx(), {"path": app})["can"], box.look(Ctx(), {"path": app})["why"]), (False, "err.boxcaged"))
+        with self.assertRaises(core.Refused) as e:
+            box.go(Ctx(), {"path": app})
+        self.assertEqual(e.exception.key, "err.boxcaged")
+        self.assertTrue(box.look(Ctx(), {"path": "/bin/ls"})["can"])
 
 
 if __name__ == "__main__":

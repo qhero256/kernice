@@ -7,7 +7,9 @@ itself decides where it writes, and in a disk with copies of itself (Btrfs, APFS
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -16,28 +18,51 @@ from pathlib import Path
 
 import core
 import disks
-from core import HOME, LINUX, MAC, WIN, WINDIR, Refused, action, needs_root, run, tool, who
+import reach
+from core import HOME, LINUX, MAC, WIN, WINDIR, Refused, action, needs_root, run, who
 
 MB = 1 << 20
 
 
+# what hangs from a disk itself and is of nobody: without some of it the PC does not even start
+ROOTS = {"bootmgr", "bootnxt", "boot", "efi", "recovery", "system volume information", "documents and settings", "pagefile.sys", "swapfile.sys", "hiberfil.sys", "dumpstack.log.tmp"}
+ALONE = {"/cdrom", "/cores", "/home", "/initrd.img", "/lost+found", "/media", "/mnt", "/private/tmp", "/srv", "/swap.img", "/swapfile", "/tmp", "/users/shared", "/vmlinuz", "/volumes"}        # what is inside can go; they, not
+
+
 def forbidden(path):
-    """Is this a place that nobody wants destroyed whole? The system, the folder of the person and its big drawers, a whole disk, Kernice."""
-    here = os.path.normcase(os.path.realpath(path))
-    home = {os.path.normcase(os.path.realpath(p)) for p in (HOME, who()[2])}
-    drawers = {os.path.join(h, os.path.normcase(n)) for h in home for n in ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Movies", "Library", "Applications", "AppData", "OneDrive", "Dropbox", ".config", ".local", ".ssh", ".gnupg",
-                                                                        "Escritorio", "Documentos", "Descargas", "Imágenes", "Música", "Vídeos")}
-    drawers |= {os.path.normcase(os.path.realpath(p)) for p in _drawers()}
-    if os.path.ismount(here) or os.path.dirname(here) == here or here in drawers:
+    """Is this a place that nobody wants destroyed whole? The system, the folder of a person and its big drawers, a whole disk, Kernice."""
+    name = reach.plain(str(path))
+    if WIN and (name.startswith("\\\\.\\") or not os.path.isabs(name)) or reach.mounted(path):
         return True
-    if any(h == here or h.startswith(here.rstrip(os.sep) + os.sep) for h in home):
+    return any(map(_needed, {reach.one(path), reach.one(name.rstrip("/" + os.sep) or name, follow=False)}))        # where it leads, and where it is: the system may need the link too
+
+
+def _needed(here):
+    homes = {reach.one(p) for p in (HOME, who()[2])}
+    drawers = {reach.one(os.path.join(h, n)) for h in (HOME, who()[2]) for n in ("Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "Movies", "Library", "Applications", "AppData", "OneDrive", "Dropbox", ".config", ".local", ".ssh", ".gnupg",
+                                                                          "Escritorio", "Documentos", "Descargas", "Imágenes", "Música", "Vídeos")}
+    drawers |= {reach.one(p) for p in _drawers()}
+    above, top = os.path.dirname(here), os.path.splitdrive(here)[1].strip(os.sep).split(os.sep)[0]
+    if above == here or here in drawers or any(h == here or h.startswith(here.rstrip(os.sep) + os.sep) for h in homes):
         return True
-    system = [str(WINDIR), os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramData", "")] if WIN else ["/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/private/etc", "/private/var/db", "/opt"] if MAC else \
-        ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/opt", "/proc", "/root", "/run/systemd", "/sbin", "/snap", "/sys", "/usr", "/var"]
-    if not here.startswith((os.path.realpath("/var/tmp") + os.sep, "/dev/shm/", *(h + os.sep for h in home))):
-        if any(s and (here == s or here.startswith(s + os.sep)) for s in (os.path.normcase(os.path.realpath(x)) if x else "" for x in system)):
+    if any(above == p and os.path.dirname(p) != p for p in map(os.path.dirname, homes)) or any(above == reach.one(os.path.join(h, n)) for h in homes for n in ("AppData", "Library", ".local")):
+        return True         # the whole folder of another person, or where the programs of this one keep everything
+    if WIN and (top in ROOTS or re.fullmatch(r"(ntuser|usrclass)\.(dat|ini|pol)", os.path.basename(here))):
+        return True
+    if not WIN and (here.lower() in ALONE or LINUX and here in _swaps()):
+        return True
+    system = [str(WINDIR), os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramData", "")] if WIN else \
+        ["/System", "/Library", "/Applications", "/usr", "/bin", "/sbin", "/private/etc", "/private/var/db", "/private/var/root", "/private/var/vm", "/opt", "/nix"] if MAC else \
+        ["/bin", "/boot", "/dev", "/efi", "/etc", "/gnu", "/lib", "/lib64", "/nix", "/opt", "/ostree", "/proc", "/root", "/run", "/sbin", "/snap", "/sys", "/sysroot", "/usr", "/var"]
+    if not here.startswith((reach.one("/var/tmp") + os.sep, "/dev/shm/", "/run/media/", *(h + os.sep for h in homes))):
+        if any(here == s or here.startswith(s + os.sep) or s.startswith(here + os.sep) for s in (reach.one(x) for x in system if x)):
             return True
-    return any(here == k or here.startswith(k + os.sep) or k.startswith(here + os.sep) for k in (os.path.normcase(os.path.realpath(p)) for p in (core.ROOT_DIR, core.STATE, core.USER, core.INSTALLED)))
+    return any(here == k or here.startswith(k + os.sep) or k.startswith(here + os.sep) for k in map(reach.one, (core.ROOT_DIR, core.STATE, core.USER, core.INSTALLED)))
+
+
+def _swaps():
+    """The files the PC uses as more memory."""
+    return {core.unescaped(line.split()[0]) for line in core.read("/proc/swaps").splitlines()[1:] if line.startswith("/")}
 
 
 def _drawers():
@@ -52,17 +77,15 @@ def _drawers():
             yield os.path.expandvars(str(v))
 
 
-def _is_link(s):
-    return stat.S_ISLNK(s.st_mode) or bool(getattr(s, "st_file_attributes", 0) & 0x400)
-
-
 def walk(path):
-    """(files, folders from the inside out, links) without ever going through a link."""
-    files, folders, links, todo = [], [], [], [path]
+    """(files, folders from the inside out, links) without ever going through a link, nor into another disk that is mounted inside."""
+    if reach.doors(path):
+        raise Refused("err.mounted", name=os.path.basename(path) or path)
+    files, folders, links, todo = [], [], [], [reach.long(path)]
     while todo:
         p = todo.pop()
         s = os.lstat(p)
-        if _is_link(s):
+        if reach.is_door(s):
             links.append(p)
         elif stat.S_ISDIR(s.st_mode):
             folders.append(p)
@@ -86,30 +109,50 @@ def where(path):
 @action("shred_look", "user")
 def look(_ctx, args):
     """What would go, before asking if it is sure."""
-    out = {"files": 0, "size": 0, "links": 0, "names": [], "no": [], "where": "good"}
+    out, moved = {"files": 0, "size": 0, "links": 0, "names": [], "no": [], "where": "good"}, False
     for p in _paths(args):
-        if not os.path.lexists(p):
+        if not os.path.lexists(reach.long(p)):
             continue
         if forbidden(p):
             out["no"].append(p)
             continue
         try:
             files, _, links = walk(p)
-        except OSError:
+        except (OSError, Refused):
             out["no"].append(p)
             continue
         out["files"] += len(files)
         out["links"] += len(links)
         out["size"] += sum(s.st_size for _, s in files)
         out["names"].append(p)
+        moved = moved or any(getattr(s, "st_file_attributes", 0) & 0xA00 for _, s in files)      # what Windows keeps compressed or with holes is written in another place
     if out["names"]:
         out["where"] = where(out["names"][0])
+        if moved and out["where"] == "good":
+            out["where"] = "copies"
     return out
 
 
 def _paths(args):
     got = args.get("paths") or []
     return [os.path.normpath(p) for p in got if isinstance(p, str) and os.path.isabs(p) and "\0" not in p][:2000]
+
+
+def _pieces(fd, size):
+    """Where a file has something: the disk of a virtual machine says 100 GB and takes 5, and filling the holes would leave the disk full."""
+    at = 0
+    while hasattr(os, "SEEK_DATA") and at < size:
+        try:
+            at = os.lseek(fd, at, os.SEEK_DATA)
+            end = os.lseek(fd, at, os.SEEK_HOLE)
+        except OSError as e:
+            if e.errno == errno.ENXIO:      # from here on, only holes
+                return
+            break      # this disk does not know
+        yield at, min(end, size)
+        at = end
+    if at < size:
+        yield at, size
 
 
 def one(path, s, ctx=None, told=None):
@@ -123,21 +166,29 @@ def one(path, s, ctx=None, told=None):
             now = os.fstat(fd)
             if (now.st_ino, now.st_dev) != (s.st_ino, s.st_dev) and not WIN or now.st_nlink > 1:
                 raise OSError("changed")
-            left = now.st_size
-            while left > 0:
-                n = os.write(fd, os.urandom(min(MB, left)))
-                left -= n
-                if told:
-                    told(n)
-                if ctx and ctx.stop.is_set():
-                    break
-            os.fsync(fd)
+            _fill(fd, now.st_size, ctx, told)
             os.ftruncate(fd, 0)
             os.fsync(fd)
         finally:
             os.close(fd)
     _gone(path, os.unlink)
     return alone
+
+
+def _fill(fd, size, ctx, told):
+    for at, end in list(_pieces(fd, size)):
+        os.lseek(fd, at, os.SEEK_SET)
+        while at < end and not (ctx and ctx.stop.is_set()):
+            try:
+                n = os.write(fd, os.urandom(min(MB, end - at)))
+            except OSError as e:
+                if e.errno == errno.ENOSPC:      # it had holes and there is no room to fill them: what there was is already covered
+                    break
+                raise
+            at += n
+            if told:
+                told(n)
+    os.fsync(fd)
 
 
 def _gone(path, how):
@@ -154,9 +205,10 @@ def shred(ctx, args):
     if args.get("sure") is not True:
         raise Refused("err.notsure")
     paths = _paths(args)
-    if any(forbidden(p) for p in paths if os.path.lexists(p)):
+    there = [p for p in paths if os.path.lexists(reach.long(p))]
+    if any(map(forbidden, there)):
         raise Refused("err.system")
-    total = max(1, sum(s.st_size for p in paths if os.path.lexists(p) for _, s in walk(p)[0]))
+    total = max(1, sum(s.st_size for p in there for _, s in walk(p)[0]))
     out, done, last = {"files": 0, "size": 0, "failed": [], "shared": []}, 0, 0.0
 
     def told(n):
@@ -166,8 +218,8 @@ def shred(ctx, args):
             last = time.monotonic()
             ctx.bar(done / total)
     ctx.say("sd.working")
-    for p in paths:
-        if not os.path.lexists(p):
+    for p in there:
+        if not os.path.lexists(reach.long(p)):      # it was inside another one
             continue
         files, folders, links = walk(p)
         for f, s in files:
@@ -175,11 +227,11 @@ def shred(ctx, args):
                 raise Refused("job.stopped")
             try:
                 if not one(f, s, ctx, told):
-                    out["shared"].append(f)      # the same content is still in another name
+                    out["shared"].append(reach.plain(f))      # the same content is still in another name
                 out["files"] += 1
                 out["size"] += s.st_size
             except OSError as e:
-                out["failed"].append({"name": f, "why": e.strerror or str(e)})
+                out["failed"].append({"name": reach.plain(f), "why": e.strerror or str(e)})
         for x in links:      # only the link: what it points at is not what was chosen
             with contextlib.suppress(OSError):
                 os.rmdir(x) if WIN and os.path.isdir(x) else os.unlink(x)
@@ -208,41 +260,52 @@ def _free(ctx, args, side):
         if code == 0:
             return {"how": "trim"}
         raise Refused("err.notrim")
-    if WIN:
-        code, text = run([tool("cipher") or "cipher", f"/w:{p['at']}"], 86400, line=ctx.raw)
-        if code:
-            raise Refused("err.failed", why=text[-160:])
-        return {"how": "over"}
-    folder = Path(p["at"]) if side == "root" else disks._writable(p)
+    folder = Path("/private/var/tmp" if MAC and p["at"] == "/" else p["at"]) if side == "root" else disks._writable(p)      # the disk of a Mac is sealed: its free space is that of the data
     if folder is None:
         raise Refused("err.nowrite")
-    return _over(ctx, folder)
+    return _over(ctx, folder, top=4 * 1024 * MB - 4 * MB if re.search("fat|vfat|msdos|dos", p["fs"].lower()) and "ex" not in p["fs"].lower() else 0)
 
 
-def _over(ctx, folder, keep=None):
-    """A file that grows with random bytes until almost no place is free, and is deleted."""
+def _fresh(folder):
+    """A file that nobody sees and that goes away by itself: if Kernice is closed by force or the light goes out, the space comes back.
+    With what is called at the end, in case it did not."""
     f = Path(folder) / f".kernice-{secrets.token_hex(6)}"
+    over = core.litter(f)
+    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_TEMPORARY", 0), 0o600)
+    with contextlib.suppress(OSError):      # Windows takes it away when it is closed, if it does not let it be deleted now
+        os.unlink(f)
+    return fd, over
+
+
+def _over(ctx, folder, keep=None, top=0):
+    """Files that grow with random bytes until almost no place is free, and are deleted. `top`: how big one can be there."""
     free = shutil.disk_usage(folder).free
     keep = max(200 * MB, free // 100) if keep is None else keep      # the system always has some air
-    total, done, last = max(1, free - keep), 0, 0.0
-    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    total, done, last, fds, full = max(1, free - keep), 0, 0.0, [], 0
     try:
-        os.unlink(f)      # without a name from the start: if the light goes out, the space comes back by itself
+        fds.append(_fresh(folder))
         while done < total:
             if ctx.stop.is_set():
                 raise Refused("job.stopped")
-            done += os.write(fd, os.urandom(4 * MB if total - done > 4 * MB else total - done))
+            if top and full >= top:
+                os.fsync(fds[-1][0])
+                fds.append(_fresh(folder))
+                full = 0
+            n = os.write(fds[-1][0], os.urandom(4 * MB if total - done > 4 * MB else total - done))
+            done, full = done + n, full + n
             if time.monotonic() - last > 0.7:
                 last = time.monotonic()
                 ctx.bar(done / total)
                 if shutil.disk_usage(folder).free < keep:
                     break
-        os.fsync(fd)
+        os.fsync(fds[-1][0])
     except OSError as e:
-        if e.errno != 28:      # full is what we wanted
+        if e.errno != errno.ENOSPC:      # full is what we wanted
             raise Refused("err.failed", why=str(e)[:160]) from e
     finally:
-        os.close(fd)
+        for fd, over in fds:
+            os.close(fd)
+            over()
     return {"how": "over", "size": done}
 
 

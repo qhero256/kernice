@@ -4,7 +4,6 @@
 complain. Here the hour comes back by itself: from the internet, or, without it, worked out from the last one that was good."""
 from __future__ import annotations
 
-import calendar
 import contextlib
 import email.utils
 import http.client
@@ -17,12 +16,11 @@ import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from core import LINUX, MAC, STATE, WIN, Refused, action, load, needs_root, psj, read, run, save, tool
+from core import BORN, LINUX, MAC, STATE, WIN, Refused, action, load, needs_root, psj, read, run, save, tool
 
 FILE = STATE / "clock.json"
 SERVERS = ["time.cloudflare.com", "time.google.com", "pool.ntp.org", "time.windows.com", "time.apple.com"]
 PAGES = ["www.google.com", "www.microsoft.com", "www.cloudflare.com", "www.apple.com"]      # by plain HTTP: with the hour wrong no certificate is good
-BORN = calendar.timegm((2026, 12, 1, 0, 0, 0))       # it cannot be earlier than this program
 
 
 def _ntp(host):
@@ -66,9 +64,16 @@ def ask():
     return None
 
 
+def has_own():
+    """The small boards, like the Raspberry, come without a clock of their own: there is no battery to change."""
+    return not LINUX or os.path.isdir("/sys/class/rtc") and bool(os.listdir("/sys/class/rtc"))
+
+
 def dead():
     """Signs that the battery of the board is spent: the list of them."""
     out = []
+    if LINUX and not has_own():
+        return []
     if LINUX:
         if re.search(r"batt_status\s*:\s*dead", read("/proc/driver/rtc")):
             out.append("ck.says")
@@ -81,23 +86,19 @@ def dead():
     elif WIN:
         rows = psj("Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-General';Id=1;StartTime=(Get-Date).AddDays(-60)} -MaxEvents 200"
                    " | ForEach-Object { [pscustomobject]@{D=(([datetime]$_.Properties[0].Value)-([datetime]$_.Properties[1].Value)).TotalSeconds} }", 60)
-        if sum(1 for r in rows if (r.get("D") or 0) > 86400) >= 2:
+        if sum(1 for r in rows if (r.get("D") or 0) > 30 * 86400) >= 2:      # a PC that wakes up also writes one, with the days it slept: two of a month do not fit in sixty days
             out.append("ck.jumps")
-    if load(FILE, {}).get("back", 0) >= 2:
+    if sum(t > time.time() - 60 * 86400 for t in load(FILE, {}).get("backs", [])) >= 2:       # with a new battery it is forgotten by itself
         out.append("ck.jumps")
     return sorted(set(out))
 
 
 def state():
+    import machine
     note = load(FILE, {})
     off = ask()
     signs = dead() if not MAC else []
-    return {"now": time.time(), "off": off, "net": off is not None, "dead": signs, "zone": time.strftime("%z"), "fixed": note.get("fixed", [])[-5:], "laptop": _laptop(), "kept": bool(load(STATE / "auto.json", {}).get("on"))}
-
-
-def _laptop():
-    import machine
-    return machine.battery()[0]
+    return {"now": time.time(), "off": off, "net": off is not None, "dead": signs, "own": has_own(), "zone": time.strftime("%z"), "fixed": note.get("fixed", [])[-5:], "laptop": machine.laptop(), "kept": bool(load(STATE / "auto.json", {}).get("on"))}
 
 
 def put(t):
@@ -141,13 +142,20 @@ def uptime():
     return time.time() - int((re.search(r"sec = (\d+)", run(["sysctl", "-n", "kern.boottime"], 5)[1]) or [0, time.time()])[1])
 
 
+def zoned(off, t):
+    """Windows and Linux on the same PC: one writes the hour of the place in the board and the other reads it as the one of Greenwich. What it is
+    wrong by is then the time zone (or the hour of the summer), and the battery is fine."""
+    z = abs(time.localtime(t).tm_gmtoff)
+    return off is not None and any(x and abs(abs(off) - x) <= 120 for x in (z, z - 3600, z + 3600, 3600))
+
+
 @action("clock", "root")
 def fix(_ctx, args):
     """Puts the hour right. {auto: the look of every start, which does nothing if it is already right}"""
     from disks import boot_id
+    off = ask()     # it can take a good while: the clock is looked at afterwards
     note, now, up, here = load(FILE, {}), time.time(), uptime(), boot_id()
-    lost = now < max(BORN, note.get("last", 0) - 120)      # time does not go back: the board forgot it
-    off = ask()
+    lost = now < BORN or note.get("boot") != here and now < note.get("last", 0) - 120      # time does not go back while the PC is off: the board forgot it
     if off is not None:
         good = now + off
         if note.get("boot") != here and note.get("last") and not lost:
@@ -164,8 +172,8 @@ def fix(_ctx, args):
     else:
         good, how = now, "own"
     moved = abs(good - now) > 30
-    if lost:
-        note["back"] = note.get("back", 0) + (note.get("boot") != here)
+    if lost and note.get("boot") != here and not (zoned(off, good) if off is not None else BORN < now and note.get("last", 0) - now < 15 * 3600):
+        note["backs"] = [*note.get("backs", []), good][-5:]        # without internet, less than a day back could be a time zone too: it is not blamed
     if moved:
         note["fixed"] = [*note.get("fixed", []), {"t": int(good), "by": round(good - now), "how": how}][-20:]
     note.update(last=good, boot=here, sure=how != "sum")
@@ -177,9 +185,9 @@ def tick():
     """Every look writes down the hour, so there is always a last good one. Costs one small file an hour."""
     from disks import boot_id
     note, now = load(FILE, {}), time.time()
-    if note.get("boot") != boot_id() or now < note.get("last", 0) - 120 or now < BORN or not note.get("sure"):
+    if note.get("boot") != boot_id() or now < BORN or not note.get("sure"):
         return fix(None, {"auto": True})
-    if now - note["last"] > 1800:
+    if not -120 <= now - note.get("last", 0) <= 1800:       # also if it was put back with the PC on: that was its owner, or the system
         note["last"] = now
         save(FILE, json.dumps(note))
     return None

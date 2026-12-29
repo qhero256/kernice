@@ -24,6 +24,7 @@ import zlib
 from array import array
 from xml.parsers import expat
 
+import reach
 from core import HOME, Refused, action, language, text
 
 MB = 1 << 20
@@ -5579,7 +5580,7 @@ def _tool(what, kind):
 
 def _long(p):
     p = os.path.abspath(p)
-    return "\\\\?\\" + p if os.name == "nt" and len(p) > 240 and not p.startswith("\\\\") else p
+    return reach.long(p) if len(p) > 180 else p                 # the copy has a longer name than the file
 
 
 def _proper(j):
@@ -5681,7 +5682,7 @@ def look_action(ctx, args):
                 j.s.f.close()
             if state == "ok" and not deep and not j.deep:
                 j.note("md.quick")
-            rows.append({"path": p, "name": os.path.basename(p), "kind": j.kind, "state": state, "what": j.told(), "can": state == "broken" or j.extra})
+            rows.append({"path": reach.plain(p), "name": os.path.basename(p), "kind": j.kind, "state": state, "what": j.told(), "can": state == "broken" or j.extra})
             ctx.bar((i + 1) / len(paths))
             if ctx.stop.is_set():
                 raise Refused("job.stopped")
@@ -5817,7 +5818,7 @@ def mend_action(ctx, args):
             finally:
                 if j.s:
                     j.s.f.close()
-            rows.append({"path": p, "out": out, "saved": saved, "notes": j.told()})
+            rows.append({"path": reach.plain(p), "out": reach.plain(out), "saved": saved, "notes": j.told()})
             ctx.bar(b)
     finally:
         _forget()

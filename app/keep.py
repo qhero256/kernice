@@ -56,7 +56,8 @@ def differs(row):
             return False        # it cannot be read from here: the administrator's half will say
     if kind == "unit":
         c = ["systemctl", *(["--user"] if d["user"] else [])]
-        return bool(d["enabled"]) and run([*c, "is-enabled", d["at"]], 10)[1].strip().split("\n")[0] == "enabled"
+        now = run([*c, "is-enabled", d["at"]], 10)[1].strip().split("\n")[0]
+        return now in ("enabled", "static", "disabled") if d.get("mask") else bool(d["enabled"]) and now == "enabled"
     if WIN and kind == "reg":
         now = win.get(d["path"], d["name"])
         return (now.hex() if isinstance(now, bytes) else now) != d.get("new")

@@ -11,7 +11,9 @@ import ipaddress
 import re
 import socket
 import struct
+import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
@@ -26,9 +28,12 @@ SERVICES = {"_googlecast._tcp": "tv", "_airplay._tcp": "tv", "_androidtvremote2.
 MAKES = {"router": "TP-Link|D-Link|NETGEAR|Zyxel|MikroTik|Ubiquiti|AVM|Linksys|Cisco|Arris|Sagemcom|Vantiva|Arcadyan|Askey|FiberHome|MitraStar|Tenda|Mercusys|Belkin", "console": "Nintendo|Valve", "printer": "Epson|Canon|Brother|Xerox|Kyocera|Lexmark",
          "tv": "Roku|Hisense|Vizio|Skyworth|TCL|Panasonic|Sharp", "speaker": "Sonos|Bose|JBL", "camera": "Reolink|Wyze|Hikvision|Dahua|EZVIZ", "home": "Espressif|Tuya|iRobot|Roborock|Haier|Midea|Bosch|Philips|Shelly", "computer": "Intel|Dell|HP|Lenovo|ASUS|Acer|MSI|Gigabyte|Raspberry Pi|VMware|Microsoft",
          "phone": "Motorola|OnePlus|OPPO|vivo|Tecno|Honor", "storage": "Synology|QNAP|Western Digital"}
-WORDS = [("phone", r"iphone|galaxy|android|pixel|redmi|poco|moto|\bphone|movil|celular"), ("tablet", r"ipad|tablet|\btab\b"), ("computer", r"macbook|imac|laptop|desktop|\bpc\b|-pc|windows|ubuntu|thinkpad"), ("tv", r"\btv\b|bravia|webos|chromecast|fire ?tv|roku|tizen|shield"),
-         ("printer", r"print|epson|deskjet|laserjet|officejet|ecotank"), ("console", r"playstation|ps[45]|xbox|nintendo|switch|steamdeck"), ("camera", r"cam\b|camera|ipc|doorbell"), ("speaker", r"speaker|homepod|echo|sonos|soundbar|google.?home|nest.?mini"), ("watch", r"watch"),
-         ("router", r"router|gateway|repeater|extender|access point|mesh"), ("storage", r"\bnas\b|diskstation"), ("home", r"bulb|plug|lamp|robot|vacuum|thermostat|esp[_-]")]
+# in this order: a «Galaxy Watch» or an «Android TV» is not a phone
+WORDS = [("tv", r"\btv\b|bravia|webos|chromecast|fire ?tv|roku|tizen|shield"), ("watch", r"watch"), ("tablet", r"ipad|tablet|\btab\b"),
+         ("phone", r"iphone|galaxy|android|pixel|redmi|\bpoco\b|\bmoto\b|\bphone|movil|celular"), ("printer", r"print|epson|deskjet|laserjet|officejet|ecotank"),
+         ("computer", r"macbook|imac|laptop|desktop|\bpc\b|-pc|windows|ubuntu|thinkpad"), ("console", r"playstation|\bps[45]\b|xbox|nintendo|steamdeck"), ("camera", r"cam\b|camera|\bipc|doorbell"),
+         ("speaker", r"speaker|homepod|\becho\b|sonos|soundbar|google.?home|nest.?mini"), ("router", r"router|gateway|repeater|extender|access point|mesh"), ("storage", r"\bnas\b|diskstation"),
+         ("home", r"bulb|plug|lamp|robot|vacuum|thermostat|\besp[_-]")]
 _makers = {}
 
 
@@ -116,7 +121,7 @@ def records(d):
             elif kind == 1 and n == 4:
                 out.append((name, "A", socket.inet_ntoa(d[at:at + 4])))
             at += n
-    except (struct.error, IndexError):
+    except (struct.error, IndexError, OSError):      # cut short
         pass
     return out
 
@@ -164,7 +169,8 @@ def _ssdp(own, wait=2.5):
         s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(own))
         s.settimeout(0.3)
         for _ in range(2):
-            s.sendto(ask, ("239.255.255.250", 1900))
+            with contextlib.suppress(OSError):      # a net that does not carry these calls
+                s.sendto(ask, ("239.255.255.250", 1900))
         end = time.time() + wait
         while time.time() < end:
             with contextlib.suppress(OSError):
@@ -222,6 +228,31 @@ def _reverse(ip):
     return ""
 
 
+def _backs(ips, wait=6):
+    """The name that the router has for each one. Windows takes seconds for each one without a name: whoever is late is left without it."""
+    out, todo, end = {}, list(ips)[::-1], time.monotonic() + wait
+
+    def some():
+        while time.monotonic() < end:
+            try:
+                ip = todo.pop()
+            except IndexError:
+                return
+            out[ip] = _reverse(ip)
+    crew = [threading.Thread(target=some, daemon=True) for _ in range(min(16, len(todo)))]
+    for t in crew:
+        t.start()
+    for t in crew:
+        t.join(max(0, end - time.monotonic()))
+    return dict(out)
+
+
+def _alone(there, said):
+    """In some networks (hotels, offices, the cloud) the router answers for every address: those are nobody. Whoever has said something stays."""
+    many = {mac for mac, n in Counter(there.values()).items() if n > 8}
+    return {ip: mac for ip, mac in there.items() if mac not in many or ip in said}
+
+
 def guess(names, brand, kinds, gate):
     """What it is, from what it says, what it offers and who made it."""
     if gate:
@@ -266,11 +297,10 @@ def look(say=lambda *_a: None):
             time.sleep(0.8)
         said, cards = said.result(), cards.result()
     say(0.6)
-    there = {ip: mac for ip, mac in neighbours().items() if ip in set(ips)}
+    there = _alone({ip: mac for ip, mac in neighbours().items() if ip in set(ips)}, {at.get("gate"), *said, *cards})
     old = _netbios(there, at["ip"])
     say(0.8)
-    with ThreadPoolExecutor(16) as pool:
-        back = dict(zip(there, pool.map(_reverse, there)))
+    back = _backs([ip for ip in there if not (said.get(ip) or {}).get("names") and not (cards.get(ip) or {}).get("name") and not old.get(ip)])
     gate = there.get(at.get("gate"), "")
     book = load(FILE, {})
     known, now, rows = book.setdefault(gate or at["gate"], {}), int(time.time()), []

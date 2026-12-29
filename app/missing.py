@@ -15,7 +15,7 @@ from pathlib import Path
 
 import core
 import parcels
-from core import LINUX, MAC, SYS32, WIN, WINDIR, Refused, action, needs_root, ps, psj, raw, read, run, tool
+from core import LINUX, MAC, SYS32, WIN, WINDIR, Refused, action, journal, needs_root, ps, psj, raw, read, run, tool, undoes, unescaped
 
 MS = "https://download.microsoft.com/download/"
 VC = {"vc14": "https://aka.ms/vs/17/release/vc_redist.{}.exe", "vc12": "https://aka.ms/highdpimfc2013{}enu", "vc11": MS + "1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_{}.exe",
@@ -191,17 +191,21 @@ def libraries(path=None):
 
 
 # ------------------------------------------------------------------------------------------------------------------------ starting up
-def _fstab():
-    """Disks the system waits for at every start and that are no longer there: it is why some PCs take a minute and a half, or never arrive."""
-    rows = []
-    for n, line in enumerate(read("/etc/fstab").splitlines()):
+def _fstab(text=None):
+    """Disks the system waits for at every start and that are no longer there: it is why some PCs take a minute and a half, or never arrive.
+    [(number of the line, counted as `fix` counts them, folder)]"""
+    rows, names = [], {}
+    if text is None:
+        text = raw("/etc/fstab") if os.path.isfile("/etc/fstab") else ""
+    for n, line in enumerate(text.split("\n")):
         f = line.split()
         if len(f) < 4 or line.lstrip().startswith("#") or not f[1].startswith("/") or f[1] == "/" or {"noauto", "nofail"} & set(f[3].split(",")):
             continue
         kind, _, value = f[0].partition("=")
         at = {"UUID": "uuid", "LABEL": "label", "PARTUUID": "partuuid", "PARTLABEL": "partlabel"}.get(kind)
-        value = value.strip('"')
-        there = os.path.exists(f"/dev/disk/by-{at}/{value}") if at else os.path.exists(f[0]) if f[0].startswith("/dev/") else True
+        if at and at not in names:      # each place writes the spaces of a name its own way
+            names[at] = {unescaped(x).lower() for x in os.listdir(f"/dev/disk/by-{at}")} if os.path.isdir(f"/dev/disk/by-{at}") else set()
+        there = unescaped(value.strip('"')).lower() in names[at] if at else os.path.exists(f[0]) if f[0].startswith("/dev/") else True
         if not there and os.path.isdir("/dev/disk/by-uuid"):
             rows.append((n, f[1]))
     return rows
@@ -262,11 +266,40 @@ def _download(url, to):
         raise Refused("err.unsigned")
 
 
+def _vc():
+    """The Visual C++ pieces installed that can be seen in the list of programs: {(view, key): how it goes}"""
+    import remove
+    import win
+    out = {}
+    for n, (hive, view) in enumerate(remove.VIEWS[:2]):
+        for k in win.subkeys(hive + remove.UNINSTALL, view):
+            v = win.values(f"{hive}{remove.UNINSTALL}\\{k}", view)
+            if str(v.get("DisplayName", "")).lower().startswith("microsoft visual c++") and not v.get("SystemComponent"):
+                m = re.fullmatch(r'"([^"]+\.exe)"\s+(.+)', str(v.get("QuietUninstallString", "")))
+                out[n, k] = [m[1], *m[2].split()] if m else ["msiexec", "/x", k, "/qn", "/norestart"] if re.fullmatch(r"\{[0-9A-Fa-f-]{36}\}", k) else None
+    return out
+
+
+@undoes("vc")
+def _unvc(d):
+    """Only what came that day and is still the same: if Windows changed it for a newer one, it is no longer ours."""
+    now = _vc()
+    for n, k in d["new"]:
+        order = now.get((n, k))
+        if order:
+            code, text = run(order, 900)
+            if code not in (0, 1605, 3010):
+                raise OSError(text.strip()[-160:] or str(code))
+
+
 def _install(ctx, one):
     if one == "net35":
+        off = "Disabled" in ps("(Get-WindowsOptionalFeature -Online -FeatureName NetFx3).State", 120)[1]
         code, text = run(["dism", "/Online", "/Enable-Feature", "/FeatureName:NetFx3", "/All", "/NoRestart"], 1800, line=ctx.line)
         if code not in (0, 3010):
             raise Refused("err.failed", why=text[-160:])
+        if off:
+            journal().add("ms.t", "cmd", {"at": "net35", "back": ["dism", "/Online", "/Disable-Feature", "/FeatureName:NetFx3", "/NoRestart"], "may_fail": True}, "repair")
         return
     pack, _, arch = one.partition(".")
     if pack not in VC and pack != "directx" or pack in VC and arch not in ("x64", "x86"):
@@ -276,9 +309,13 @@ def _install(ctx, one):
         ctx.say("ms.down")
         _download(VC[pack].format(arch) if pack in VC else DIRECTX, exe)
         ctx.say("ms.putting")
+        before = _vc() if pack in VC else {}
         code, _ = run([str(exe), *(QUIET[pack] if pack in VC else ["/Q"])], 1200)
-        if code not in (0, 1638, 3010):      # 1638: a newer one is already there
+        if code not in (0, 1638, 3010, 5100):      # 1638 and 5100: a newer one is already there
             raise Refused("err.failed", why=str(code))
+        now = _vc() if pack in VC else {}
+        if set(now) - set(before) and not set(before) - set(now):      # if it took the place of an older one, taking it out would leave none
+            journal().add("ms.t", "vc", {"at": one, "new": [list(x) for x in set(now) - set(before)]}, "repair")
 
 
 def _install_so(ctx, name, bits):
@@ -308,12 +345,13 @@ def fix(ctx, args):
             if m := re.fullmatch(r"so:([\w+.-]+):(32|64)", i):
                 _install_so(ctx, m[1], int(m[2])) if LINUX else None
             elif i.startswith("fstab:") and LINUX:
-                rows = dict((at, n) for n, at in _fstab())
+                now = raw("/etc/fstab")
+                rows = dict((at, n) for n, at in _fstab(now))
                 if i[6:] in rows:
-                    lines = raw("/etc/fstab").split("\n")
+                    lines = now.split("\n")
                     f = re.match(r"^(\s*\S+\s+\S+\s+\S+\s+)(\S+)(.*)$", lines[rows[i[6:]]], re.S)
                     lines[rows[i[6:]]] = f"{f[1]}{f[2]},nofail,x-systemd.device-timeout=5s{f[3]}"
-                    core.set_file("bo.disk", "/etc/fstab", "\n".join(lines), "repair")
+                    core.set_file("ms.boot", "/etc/fstab", "\n".join(lines), "repair")
                     run(["systemctl", "daemon-reload"], 30)
             elif i == "recovery" and WIN:
                 code, text = run(["reagentc", "/enable"], 120)

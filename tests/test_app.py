@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """What can be proved without touching the PC: everything happens in a temporary folder. Windows, Linux and macOS.
 python -m unittest discover -s tests"""
+import ast
+import contextlib
 import json
 import os
 import re
@@ -10,9 +12,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TMP = Path(os.path.realpath(tempfile.mkdtemp(prefix="kernice-")))
 os.environ["KERNICE_STATE"] = str(TMP / "state")
@@ -28,6 +32,7 @@ import memory  # noqa: E402
 import parcels  # noqa: E402
 import remove  # noqa: E402
 import repair  # noqa: E402
+import server  # noqa: E402
 import startup  # noqa: E402
 import tweaks  # noqa: E402
 
@@ -61,10 +66,11 @@ class Files(unittest.TestCase):
         outside, box = TMP / "w/outside", TMP / "w/box"
         keep = put(outside / "document.txt", "mine", 9)
         put(box / "a/old.tmp", "1234", 9)
-        put(box / "new.tmp")
         link(box / "door", outside)
         link(box / "a/door", outside)
-        self.assertEqual(clean.wipe(box, True, 86400), 4)
+        put(box / "new.tmp", days=-9)
+        with mock.patch("time.time", lambda now=time.time() + 9 * 86400: now):
+            self.assertEqual(clean.wipe(box, True, 86400), 4)
         self.assertEqual(keep.read_text(), "mine")
         self.assertTrue((box / "new.tmp").exists())
         self.assertFalse((box / "a/old.tmp").exists())
@@ -121,8 +127,25 @@ class Undo(unittest.TestCase):
         done, failed = self.j.undo()
         self.assertEqual((done, [f["key"] for f in failed], [r["key"] for r in self.j.all()]), (["good"], ["bad"], ["bad"]))
 
+    def test_two_windows_putting_it_back_at_once(self):
+        """What the other one put back meanwhile is not a failure, and it is not put back twice."""
+        for n in "ab":
+            self.j.add(n, "cmd", {"at": n, "back": [sys.executable, "-c", ""]})
+        was = core._undoer
+
+        def slow(kind):
+            self.j.drop(self.j.all()[0]["id"])      # while «b» goes back, the other window finishes with «a»
+            return was(kind)
+        core._undoer = slow
+        try:
+            self.assertEqual(self.j.undo(), (["b"], []))
+        finally:
+            core._undoer = was
+        self.assertEqual(self.j.all(), [])
+
     def test_broken_journal_stops_changes(self):
-        self.j.path.write_text("[{broken")
+        for p in (self.j.path, self.j.twin):
+            p.write_text("[{broken")
         with self.assertRaises(core.Refused):
             self.j.add("a", "none", {"at": "1"})
         self.assertEqual(self.j.path.read_text(), "[{broken")
@@ -250,14 +273,31 @@ class Quarantine(unittest.TestCase):
         self.assertEqual((n, len(failed)), (0, 1))
         self.assertEqual(core.journal().all(), [])
 
+    def test_too_much_to_look_at_it_all(self):
+        """Then nobody says that there are no passwords inside."""
+        put(self.base / "Zorro Player/a/b/c")
+        self.assertFalse(remove.precious(self.base / "Zorro Player"))
+        real = remove._list
+        with mock.patch.object(remove, "_list", lambda f: real(f) * 30000):
+            self.assertTrue(remove.precious(self.base / "Zorro Player"))
+
+    @unittest.skipUnless(core.MAC, "of Mac")
+    def test_another_program_that_starts_the_same(self):
+        for n in ("com.zorro.player.plist", "com.zorro.player.helper.plist", "com.zorro.player.canary.plist"):
+            put(self.home / "Library/Preferences" / n)
+        a, canary = {**self.app, "bundle": "com.zorro.player", "cmd": ""}, {**self.app, "id": "x:c", "name": "Canary", "bundle": "com.zorro.player.canary", "cmd": ""}
+        found = lambda o: {os.path.basename(x["at"]) for x in remove.leftovers(a, o) if x["at"].startswith(str(self.home))}  # noqa: E731
+        self.assertEqual(found([]) - found([canary]), {"com.zorro.player.canary.plist"})
+
     def test_expires(self):
         put(self.base / "Zorro Player/a")
         remove.quarantine("Zorro", [{"kind": "file", "at": str(self.base / "Zorro Player")}], "user")
         remove.expire()
         self.assertEqual(len(core.journal().all()), 1)
-        core.save(core.journal().path, [dict(r, t=r["t"] - 31 * 86400) for r in core.journal().all()])
-        remove.expire()
-        self.assertEqual((core.journal().all(), list(remove._box().iterdir())), ([], []))
+        for days, left in ((31, 1), (32.5, 0)):
+            with mock.patch("time.time", lambda now=time.time() + days * 86400: now):
+                remove.expire()
+            self.assertEqual((len(core.journal().all()), len(list(remove._box().iterdir()))), (left, left))
 
 
 class Dump(unittest.TestCase):
@@ -289,7 +329,7 @@ class Dump(unittest.TestCase):
 class Modules(unittest.TestCase):
     def test_each_one_loads_alone(self):
         """One that asks for something of another system does not even start, and the rest hides it."""
-        names = sorted(f.stem for f in (ROOT / "app").glob("*.py") if f.stem != "window" and (f.stem != "win" or core.WIN))        # window.py is a program by itself
+        names = sorted(f.stem for f in (ROOT / "app").glob("*.py") if f.stem != "window" and (f.stem not in ("win", "person") or core.WIN))        # window.py is a program by itself
         code = "import sys; sys.path.insert(0, sys.argv[1]); __import__(sys.argv[2])"
         for i in range(0, len(names), 8):
             some = {n: subprocess.Popen([sys.executable, "-B", "-c", code, str(ROOT / "app"), n], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -297,6 +337,126 @@ class Modules(unittest.TestCase):
             for n, p in some.items():
                 text = p.communicate()[1]
                 self.assertEqual((n, p.returncode), (n, 0), text[-600:])
+
+
+class Console(unittest.TestCase):
+    def test_how_each_change_is_called(self):
+        import cli
+        cli.LANG[0] = "en"
+        self.addCleanup(cli.LANG.__setitem__, 0, cli.LANG[0])
+        book = json.loads((ROOT / "ui/lang/en.json").read_text(encoding="utf-8"))
+        a_fix = next(k[3:] for k in sorted(book) if k.startswith("rp."))
+        for group, key, name in (
+            ("repair", "ms.t", book["ms.t"]), ("repair", "ms.boot", book["ms.boot"]), ("repair", a_fix, book[f"rp.{a_fix}"]),
+            ("boost", "gpu:C:\\g\\a.exe", book["ga.gpu.fast"]), ("mode", "anything", book["hi.mode"]),
+            ("startup", "start:user|/home/a/.config/autostart/Some App.desktop|Some App.desktop", "Some App"),
+            ("startup", "start:HKCU|Run|OneDrive", "OneDrive"), ("wall", "wall:Firefox", "Firefox"), ("odd", "nobody.knows", "nobody.knows")):
+            self.assertEqual(cli.called({"group": group, "key": key}), name)
+
+
+class Old(unittest.TestCase):
+    """The oldest Python that Kernice says it works with is 3.8: nothing newer may slip in."""
+
+    def test_nothing_newer_than_3_8(self):
+        import ast
+        newer = {"removesuffix", "removeprefix", "is_relative_to", "with_stem", "hardlink_to", "readlink_to", "pairwise", "batched",
+                 "bit_count", "to_thread", "TaskGroup", "ExceptionGroup", "tomllib", "zoneinfo", "graphlib", "walk_up", "file_digest"}
+        for f in sorted((ROOT / "app").glob("*.py")):
+            tree = ast.parse(f.read_text(encoding="utf-8"), feature_version=(3, 8))
+            for n in ast.walk(tree):
+                name = n.attr if isinstance(n, ast.Attribute) else n.names[0].name if isinstance(n, ast.Import) else getattr(n, "module", None) if isinstance(n, ast.ImportFrom) else None
+                self.assertNotIn(name, newer, f"{f.name}:{getattr(n, 'lineno', 0)}")
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "zip":
+                    self.assertNotIn("strict", [k.arg for k in n.keywords], f"{f.name}:{n.lineno}")
+
+    def test_no_name_twice(self):
+        """The second one would take the place of the first without a word."""
+        import ast
+        for f in sorted((ROOT / "app").glob("*.py")):
+            seen = set()
+            for n in ast.parse(f.read_text(encoding="utf-8")).body:
+                names = {t.id for t in n.targets if isinstance(t, ast.Name)} if isinstance(n, ast.Assign) else {n.name} if isinstance(n, (ast.FunctionDef, ast.ClassDef)) else set()
+                self.assertEqual(names & seen - {"_"}, set(), f"{f.name}:{n.lineno}")
+                seen |= names
+
+
+class Asking(unittest.TestCase):
+    def orders(self):
+        """Every order of PowerShell that is written in app/, with the file it is in."""
+        for f in sorted((ROOT / "app").glob("*.py")):
+            for n in ast.walk(ast.parse(f.read_text("utf-8"))):
+                if isinstance(n, ast.Constant) and isinstance(n.value, str) and f.name != "core.py":
+                    for m in core.PS_ORDER.finditer(n.value):
+                        if m[0] not in ("Update-Settings", "Update-Package"):       # these are of other programs
+                            yield f.name, m[0], m[1]
+
+    def test_powershell_is_told_where_everything_is(self):
+        """If not, it looks for it in all its parts: 22 s each time in a new Windows 11."""
+        known = set(core.PS_BASE.split()) | {x for has in core.PS_PARTS.values() for x in has.split()}
+        self.assertGreater(len(list(self.orders())), 80)
+        self.assertEqual([x for x in self.orders() if x[2] not in known], [])
+        for script, want in (("Get-Volume | Select-Object Size", ["CimCmdlets", "Storage"]), ("@(Get-WinEvent -FilterHashtable @{ProviderName='Microsoft-Windows-WHEA-Logger'})", ["CimCmdlets", "Microsoft.PowerShell.Diagnostics"]), ("$x.Count", [])):
+            got = core.ps_with(script)
+            self.assertTrue(got.endswith(";" + script), got)
+            self.assertEqual(re.search(r"Import-Module (\S+)", got)[1].split(",")[2:], want)
+        self.assertEqual(core.ps_with("Get-Nonsense; Get-Volume"), "Get-Nonsense; Get-Volume")
+
+    @unittest.skipUnless(core.WIN, "only in Windows")
+    def test_and_everything_is_where_it_is_told(self):
+        parts = {x: p for p, has in core.PS_PARTS.items() for x in has.split()}
+        orders = sorted({(name, parts.get(x, "")) for _, name, x in self.orders()})
+        got = {r["n"].lower(): r["m"] for r in core.psj("$env:K_N -split ',' | ForEach-Object { $c = Get-Command $_; @{n=$_; m=[string]$c.ModuleName} }; $null = 'Get-Nonsense'", 300, K_N=",".join(n for n, _ in orders))}
+        for name, part in orders:
+            if got.get(name.lower()):      # not every Windows has all of them
+                self.assertIn(got[name.lower()].replace("ConfigDefender", "Defender"), (part,) if part else ("Microsoft.PowerShell.Core", "Microsoft.PowerShell.Utility", "Microsoft.PowerShell.Management"), name)
+
+    def test_what_powershell_answers(self):
+        """One thing, several, none, a warning around it, or a list written as PowerShell 5 does."""
+        was = core.ps
+        try:
+            for said, want in (('{"A":1}', [{"A": 1}]), ('[{"A":1},{"A":2}]', [{"A": 1}, {"A": 2}]), ("", []), ("null", []), ("WARNING: old\n[1,2]\n", [1, 2]), ("[null,3]", [3]), ("Access denied", []),
+                               ('{"value":[{"A":1}],"Count":1}', [{"A": 1}]), ('{"P":{"value":["x","y"],"Count":2}}', [{"P": ["x", "y"]}])):
+                core.ps = lambda *a, said=said, **k: (0, said)
+                self.assertEqual(core.psj("Get-Thing"), want, said)
+        finally:
+            core.ps = was
+        self.assertEqual([core.many(x) for x in (None, [], [1], 1, {"a": 1})], [[], [], [1], [1], [{"a": 1}]])
+
+
+class Administrator(unittest.TestCase):
+    def test_stop_reaches_the_other_side(self):
+        """Two processes, as they are in truth: only the question for the password is missing."""
+        there = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import core
+core.is_admin = lambda: True
+def slow(ctx, args):
+    ctx.say("sd.working")
+    end = time.monotonic() + args["most"]
+    while time.monotonic() < end:
+        if ctx.stop.is_set():
+            raise core.Refused("job.stopped")
+        time.sleep(.05)
+    return {"n": 1}
+core.ACTIONS["slow"] = {"root": slow}
+sys.exit(core.root_main(*sys.argv[2:6]))"""
+
+        def start(cmd):
+            p = subprocess.Popen([sys.executable, "-c", there, str(core.APP), *cmd[-4:]])
+            self.addCleanup(p.wait)
+
+            def wait(seconds):
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    return p.wait(seconds)
+            return wait
+        said, stop = [], threading.Event()
+        with mock.patch.object(core, "_start_windows" if core.WIN else "_start_unix", start):
+            self.assertEqual(core.as_root("slow", {"most": 0}, core.Ctx(said.append)), {"n": 1})
+            began, ctx = time.monotonic(), core.Ctx(lambda e: e.get("k") == "sd.working" and stop.set(), stop)
+            with self.assertRaises(core.Refused) as e:
+                core.as_root("slow", {"most": 30}, ctx)
+        self.assertEqual((e.exception.key, time.monotonic() - began < 20, said[-1]["k"]), ("job.stopped", True, "sd.working"))
 
 
 class Parcels(unittest.TestCase):
@@ -361,6 +521,47 @@ class Cold(unittest.TestCase):
         big = [round((b - a) / (1 << 20)) for a, b in memory._cold(os.getpid())]
         self.assertTrue(any(32 <= n < 60 for n in big), big)
         self.assertLess(sum(big), 62)
+
+
+@unittest.skipIf(core.WIN, "the browsers of this test are little files of Unix")
+class Window(unittest.TestCase):
+    """The browser that shows it."""
+
+    def setUp(self):
+        self.at = Path(tempfile.mkdtemp(dir=TMP))
+
+    def browser(self, name, text):
+        (self.at / name).write_text("#!/bin/sh\n" + text + "\n")
+        (self.at / name).chmod(0o755)
+        return str(self.at / name)
+
+    def test_one_that_falls_leaves_its_place_to_the_next(self):
+        opened, said = [], self.at / "said"
+        falls, broken, good = self.browser("falls", "kill -TRAP $$"), str(self.at / "not there"), self.browser("good", f'echo "$1" > "{said}"; exec sleep 20')
+
+        def see():
+            for _ in range(600):      # a Mac that is busy needs more than ten seconds to start a program
+                if opened or said.is_file() and said.read_text().strip():
+                    break
+                time.sleep(0.1)
+            server.gone[0] = 1.0      # as if the person had taken Kernice away: it closes at once
+        for left, asked in (([falls, broken, good], []), ([falls], [mock.ANY])):
+            opened.clear()
+            said.write_text("")
+            with mock.patch.multiple(server, _own=lambda _u: None, _browsers=lambda left=left: left, open_url=opened.append, gone=[0.0], ONCE=["once"], last=[time.time()], leaving=[0.0], USER=self.at), mock.patch.object(server.setup, "last_trace", lambda: False):
+                eye = threading.Thread(target=see)
+                eye.start()
+                server.serve()
+                eye.join()
+            self.assertEqual((opened, said.read_text().startswith("--app=http://127.0.0.1:")), (asked, not asked))
+
+    @unittest.skipUnless(sys.platform == "linux", "of Linux")
+    def test_the_one_of_snap_is_not_used(self):
+        self.browser("chromium", "exec /snap/bin/chromium \"$@\"")
+        good = self.browser("google-chrome", "true")
+        os.symlink(good, self.at / "google-chrome-stable")
+        with mock.patch.dict(os.environ, {"PATH": str(self.at)}):
+            self.assertEqual(server._browsers(), [str(self.at / "google-chrome")])
 
 
 class Rules(unittest.TestCase):

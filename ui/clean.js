@@ -9,7 +9,7 @@ PAGES.junk = (main) => {
     if (!all.length) return nothing("clean.none");
     const total = h("p"), groups = ["own", "net", "system"].map((g) => [g, all.filter((r) => (r.group || "own") === g)]).filter(([, some]) => some.length);
     const lists = groups.map(([, some]) => boxes(some, (r) => ({ name: t(`cl.${r.id}`), sub: t(`cl.${r.id}.why`), on: r.advised, right: r.size ? size(r.size) : "" }), () => sum()));
-    const chosen = () => lists.flatMap((x) => x.chosen()), sum = () => { total.textContent = t("clean.total", { size: chosen().reduce((s, r) => s + (r.size || 0), 0) }); };
+    const chosen = () => lists.flatMap((x) => x.chosen()), sum = () => { total.textContent = bidi(t("clean.total", { size: chosen().reduce((s, r) => s + (r.size || 0), 0) })); };
     sum();
     const go = async () => {
       if (!chosen().length) return toast(t("err.pick"), true);
@@ -32,20 +32,22 @@ PAGES.apps = (main) => {
   const sweep = async (app, items) => {
     const r = await job("sweep", { name: app.name, items });
     await load();
-    place.prepend(note(t("remove.done", { name: app.name, size: r.freed || 0, n: r.taken || 0 }), "good"), failures(r.failed, (f) => f.at || "") || "");
+    place.prepend(note(t("remove.done", { name: app.name, size: r.freed || 0, n: r.taken || 0 }), "good"), failures(r.failed, (f) => f.name || f.at || f.id || "") || "");
   };
   const take = async (x) => {
     const p = await job("remove_plan", { id: x.id }), extra = [...p.with, ...p.orphans];
     if (!await ask({ title: t("remove.ask", { name: x.name }), body: [x.about && x.about.say === "keep" ? note(t("kn.keep.ask"), "warn") : null, t("remove.how"), ...(extra.length ? [h("p", { text: t("remove.with") }), h("p", { class: "dim", text: extra.join(", ") })] : [])].filter(Boolean), yes: t("remove.go"), cls: "main" })) return;
     await job("leftovers", { id: x.id });
-    const r = await job("remove", { id: x.id, with: p.with });
+    const r = await job("remove", { id: x.id, with: p.with, orphans: p.orphans });
     if (!r.removed && !r.broken) { await load(); return toast(t("cli.stays", { name: x.name }), true); }
+    const stays = () => { if (r.stays) place.prepend(note(t("remove.stays", { at: r.stays }), "warn")); };
     const left = (await job("leftovers", { id: x.id })).items, view = (i) => ({ name: i.at.split(/[\\/]/).pop() + (i.name ? ` · ${i.name}` : ""), sub: i.at, on: i.sure, right: i.size ? size(i.size) : "", tag: i.own ? tag(t("rm.own.short"), "warn") : null });
-    if (!left.length) { await load(); return toast(t("remove.clean", { name: x.name })); }
+    if (!left.length) { await load(); return r.stays ? stays() : toast(t("remove.clean", { name: x.name })); }
     const sure = boxes(left.filter((i) => i.sure), view), maybe = boxes(left.filter((i) => !i.sure && !i.own), view), own = boxes(left.filter((i) => i.own), view);
     const yes = await ask({ title: t("remove.left", { name: x.name }), body: [t("remove.left.why"), sure.childElementCount ? sure : null, ...(maybe.childElementCount ? [h("h3", { text: t("remove.maybe") }), maybe] : []), ...(own.childElementCount ? [h("h3", { text: t("rm.own") }), own] : [])].filter(Boolean), yes: t("remove.sweep"), no: t("remove.keep") });
     const items = [...sure.chosen(), ...maybe.chosen(), ...own.chosen()];
     if (yes && items.length) await sweep(x, items); else await load();
+    stays();
   };
   const draw = () => {
     const word = plain(find.value.trim()), k = by.value, order = { name: (a, b) => a.name.localeCompare(b.name, ME.lang), size: (a, b) => (b.size || 0) - (a.size || 0), date: (a, b) => String(b.date || "").localeCompare(String(a.date || "")) }[k];
@@ -81,7 +83,7 @@ PAGES.orphans = (main) => {
       if (!ids.length) return toast(t("err.pick"), true);
       const r = await job("orphans_clean", { ids });
       await load();
-      place.prepend(note(t("or.done", { n: r.n, size: r.size }), "good"), failures(r.failed, (f) => f.name || f.at || "") || "");
+      place.prepend(note(t("or.done", { n: r.n, size: r.size }), "good"), failures(r.failed, (f) => f.name || f.at || f.id || "") || "");
     };
     return [card(h("div", { class: "go" }, btn(t("or.go"), go, "main big act"), h("p", { class: "dim", text: t("or.safe") }))),
       sure.childElementCount ? card(h("h2", { text: t("or.sure", { n: sure.childElementCount }) }), sure) : null,

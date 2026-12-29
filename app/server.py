@@ -21,7 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from core import ACTIONS, APP, HOME, INSTALLED, LANGS, LINUX, MAC, ROOT_DIR, UI, USER, VERSION, WIN, Ctx, Refused, door, language, open_url, perform, ps, run, settings, tool
+import core
+from core import ACTIONS, APP, HOME, INSTALLED, LANGS, LINUX, MAC, ROOT_DIR, UI, USER, VERSION, WIN, Ctx, Refused, door, language, open_url, perform, ps, read, run, settings, tool, written
 
 KEY, ONCE = secrets.token_urlsafe(32), [secrets.token_urlsafe(24)]
 CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -41,6 +42,18 @@ auto, clean, games, memory, optimize, remove, setup, startup, tweaks, know = map
 last = [time.time()]        # when the page last asked for something
 leaving = [0.0]             # when it said it was going
 gone = [0.0]                # when Kernice was uninstalled from its own window
+
+
+def _which():
+    """Which Kernice is in the disk. An update leaves this window half with the old one and half with the new one: each piece is read when it is needed."""
+    try:
+        s = os.stat(APP / "core.py")
+        return s.st_ino, s.st_size, s.st_mtime_ns
+    except OSError:
+        return None     # it is not there any more: that is not an update
+
+
+MINE = _which()
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- jobs
@@ -208,6 +221,7 @@ LOOK = {
 class Web(BaseHTTPRequestHandler):
     protocol_version, server_version, sys_version = "HTTP/1.1", "Kernice", ""
     timeout = 60
+    disable_nagle_algorithm = True
 
     def log_message(self, *_a):
         pass
@@ -222,7 +236,7 @@ class Web(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def json(self, data, code=200):
-        self.answer(code, json.dumps(data, ensure_ascii=False).encode())
+        self.answer(code, written(data))
 
     def ours(self):
         """Another page of the browser cannot get here even if it makes its name point to this PC."""
@@ -259,7 +273,7 @@ class Web(BaseHTTPRequestHandler):
         except ValueError:
             return self.answer(400)
         if self.path == "/api/enter":       # the key of the address works once: after that, whoever sees it cannot use it
-            if ONCE and hmac.compare_digest(str(a.get("once", "")).encode(), ONCE[0].encode()):
+            if ONCE and hmac.compare_digest(str(a.get("once", "")).encode(), ONCE[0].encode()) and not _stranger(self.client_address[1], self.server.server_port):
                 ONCE.clear()
                 last[0] = time.time()
                 return self.json({"key": KEY})
@@ -276,8 +290,13 @@ class Web(BaseHTTPRequestHandler):
         except Exception as e:
             return self.json({"error": "err.failed", "a": {"why": f"{type(e).__name__}: {e}"[:200]}})
 
+    def same(self):
+        if _which() not in (MINE, None):
+            raise Refused("err.updated")
+
     def route(self, path, a):
         if path == "/api/do":
+            self.same()
             return begin(str(a.get("action")), a.get("args") if isinstance(a.get("args"), dict) else {})
         if path in ("/api/job", "/api/stop"):
             job = JOBS.get(str(a.get("id")))
@@ -297,24 +316,53 @@ class Web(BaseHTTPRequestHandler):
         look = LOOK.get(path[5:]) if path.startswith("/api/") else None
         if not look:
             raise Refused("err.unknown")
+        self.same()
         return look(a)
 
 
+def _stranger(theirs, ours):
+    """Is it another person of this PC who calls? The address of the window goes in the arguments of the browser, and in Linux and macOS all can read
+    those. What does not say whose it is, is let in: the key is still needed."""
+    if LINUX:
+        for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+            for line in read(f, 1 << 24).splitlines()[1:]:
+                r = line.split()
+                if len(r) > 7 and r[1].endswith(f":{theirs:04X}") and r[2].endswith(f":{ours:04X}"):
+                    return int(r[7]) not in (os.getuid(), 0)
+    elif MAC:       # it only shows what is of this person: our end is there, and theirs has to be too
+        rows = run(["/usr/sbin/lsof", "-nP", f"-iTCP:{theirs}", "-sTCP:ESTABLISHED", "-Fn"], 10)[1]
+        return f":{ours}->" in rows and f":{theirs}->" not in rows
+    return False
+
+
 # ------------------------------------------------------------------------------------------------------------------------ the window
-def _browser(url):
-    """A window without tabs, of a browser this PC already has. Edge comes with Windows."""
+def _snapped(exe):
+    """The Chromium of snap, which cannot use our folder: it, or the little file that calls it."""
+    with contextlib.suppress(OSError), open(exe, "rb") as f:
+        start = f.read(4096)
+        return os.path.realpath(exe).startswith("/usr/bin/snap") or start.startswith(b"#!") and b"/snap/" in start
+    return True
+
+
+def _browsers():
+    """Those of this PC that can show a window without tabs, the one that takes less first. Edge comes with Windows."""
     if WIN:
         found = [Path(os.environ.get(v, ""), p) for v in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA") for p in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe",
                  r"BraveSoftware\Brave-Browser\Application\brave.exe")]
-        exe = next((str(p) for p in found if p.is_file()), None)
     elif MAC:
         found = [Path("/Applications", p) for p in ("Google Chrome.app/Contents/MacOS/Google Chrome", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "Brave Browser.app/Contents/MacOS/Brave Browser")]
-        exe = next((str(p) for p in found if p.is_file()), None)
     else:
-        exe = next((x for x in map(shutil.which, ("chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "microsoft-edge-stable", "brave-browser", "vivaldi-stable")) if x), None)
-    if exe and not (LINUX and os.path.realpath(exe).startswith("/usr/bin/snap")):      # the Chromium of snap cannot use our folder
-        return subprocess.Popen([exe, f"--app={url}", f"--user-data-dir={USER / 'window'}", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-background-networking", "--disable-sync",
-                                 "--disable-features=Translate,msEdgeSidebarV2", "--window-size=1180,780"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        there = map(shutil.which, ("chromium", "chromium-browser", "google-chrome-stable", "google-chrome", "microsoft-edge-stable", "brave-browser", "vivaldi-stable"))
+        return list({os.path.realpath(x): x for x in there if x and not _snapped(x)}.values())
+    return [str(p) for p in found if p.is_file()]
+
+
+def _browser(url, left):
+    """The next one of those that are left. With none, whatever the user has for a page."""
+    while left:
+        with contextlib.suppress(OSError):
+            return subprocess.Popen([left.pop(0), f"--app={url}", f"--user-data-dir={USER / 'window'}", "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-background-networking",
+                                     "--disable-sync", "--disable-features=Translate,msEdgeSidebarV2", "--window-size=1180,780", *["--password-store=basic"][:LINUX]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     open_url(url)
     return None
 
@@ -322,10 +370,10 @@ def _browser(url):
 def _own(url):
     """Linux: a window of our own with the WebKitGTK of the system, which takes less than a browser. None if it is not there."""
     python = next((p for p in ("/usr/bin/python3", sys.executable) if os.access(p, os.X_OK)), None)
-    if not python or subprocess.run([python, "-c", "import gi;gi.require_version('Gtk','3.0');\ntry: gi.require_version('WebKit2','4.1')\nexcept ValueError: gi.require_version('WebKit2','4.0')"],
+    if not python or subprocess.run([python, "-I", "-c", "import gi;gi.require_version('Gtk','3.0');\ntry: gi.require_version('WebKit2','4.1')\nexcept ValueError: gi.require_version('WebKit2','4.0')"],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode:
         return None
-    p = subprocess.Popen([python, "-B", str(APP / "window.py"), str(UI / "kernice.svg"), str(USER / "window")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    p = subprocess.Popen([python, "-I", "-B", str(APP / "window.py"), str(UI / "kernice.svg"), str(USER / "window")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     p.stdin.write(url + "\n")
     p.stdin.close()
     return p if p.stdout.readline().strip() == "ready" else None
@@ -338,17 +386,19 @@ def serve(show=True, page=""):
     web.here = f"http://127.0.0.1:{web.server_port}"
     url = f"{web.here}/#{ONCE[0]}" + (f"/{page}" if re.fullmatch(r"[a-z]+(?:/[a-z]+)?", page) else "")
     threading.Thread(target=web.serve_forever, args=(0.5,), daemon=True).start()
+    threading.Thread(target=core.leftovers, daemon=True).start()
     if (USER / "asleep.json").is_file():       # a game was cut in the middle
         with contextlib.suppress(Exception):
             games.rescue()
-    window, mine = None, False
+    window, mine, left, since = None, False, [], time.time()
     settings(uses=int(settings().get("uses", 0)) + 1)
     if not show or os.environ.get("KERNICE_URL"):
         print(url, flush=True)
     elif LINUX and (window := _own(url)):
         mine = True
     else:
-        window = _browser(url)
+        left = _browsers()
+        window = _browser(url, left)
     start = time.time()
     try:
         while True:
@@ -356,6 +406,8 @@ def serve(show=True, page=""):
             if any(not j.over for j in JOBS.values()):
                 continue      # it never leaves something half done, even with the window closed
             now = time.time()
+            if ONCE and window and not mine and window.poll() and now - since > (1 if window.returncode < 0 else 8):      # it fell before showing anything
+                window, since = _browser(url, left), now
             if gone[0]:
                 if window and window.poll() is None and now - gone[0] < 12:     # time to read the goodbye
                     continue
@@ -374,8 +426,7 @@ def serve(show=True, page=""):
     web.shutdown()
     if gone[0]:
         for _ in range(20):       # the browser takes a moment to let go of its files
-            setup.last_trace()
-            if not USER.exists():
+            if not setup.last_trace() or not USER.exists():
                 break
             time.sleep(0.5)
 

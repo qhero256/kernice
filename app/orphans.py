@@ -9,6 +9,7 @@ import gzip
 import os
 import plistlib
 import re
+import secrets
 import shlex
 import time
 from pathlib import Path
@@ -26,21 +27,20 @@ PATH_DIRS = ("/usr/bin", "/usr/local/bin", "/usr/sbin", "/usr/games", "/snap/bin
 def gone(path):
     """Does it really not exist? What is on a disk that is not plugged in now, or in the network, is not «gone»."""
     p = str(path)
-    if not os.path.isabs(p) or os.path.lexists(p):
+    if not os.path.isabs(p):
+        return False
+    try:
+        os.lstat(p)
+        return False
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except (OSError, ValueError):      # no permission to look, or a name that cannot be read, is not an answer
         return False
     if WIN:
         import ctypes
         drive = os.path.splitdrive(p)[0]
         return bool(re.fullmatch(r"[A-Za-z]:", drive)) and ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 3 and os.path.isdir(drive + "\\")
-    if p.startswith(("/media/", "/mnt/", "/run/media/", "/Volumes/", "/net/", "/app/", "/run/host/")):      # other disks, and paths that only exist inside a Flatpak
-        return False
-    try:
-        os.stat(p)
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:      # no permission to look is not an answer
-        return False
-    return False
+    return not p.startswith(("/media/", "/mnt/", "/run/media/", "/Volumes/", "/net/", "/app/", "/run/host/"))      # other disks, and paths that only exist inside a Flatpak
 
 
 def _touched(path, limit=400):
@@ -64,7 +64,7 @@ def _title(name):
     return parts[-1] if parts[-1] != parts[-1].lower() or len(parts) < 3 else " ".join(parts[1:])
 
 
-def _row(kind, at, name, why, side, sure=True, size=None, **more):
+def _row(kind, at, title, why, side, sure=True, size=None, **more):
     a = more.pop("a", {})
     if kind == "file":
         if not remove.may_take(at, side):
@@ -72,7 +72,7 @@ def _row(kind, at, name, why, side, sure=True, size=None, **more):
         own = side == "user" and os.path.isdir(at) and remove.precious(at)
         sure, why = sure and not own, "lf.own" if own else why
         size = size_of(at, 20000)
-    return {"id": f"{side}|{kind}|{at}|{more.get('name', '')}", "kind": kind, "at": str(at), "title": name, "why": {"k": why, "a": a}, "side": side, "sure": sure, "size": size or 0, **more}
+    return {"id": f"{side}|{kind}|{at}|{more.get('name', '')}", "kind": kind, "at": str(at), "title": title, "why": {"k": why, "a": a}, "side": side, "sure": sure, "size": size or 0, **more}
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ Linux
@@ -163,15 +163,30 @@ def _harmless(name):
 
 
 def _purge(names):
-    """The settings the package left are kept in the quarantine; only then does the system forget it."""
+    """The settings the package left are kept in the quarantine, where nobody else can read them: some have passwords. Only then does the system forget it."""
     done, failed = 0, []
     for n in names:
         files = [x.split()[0] for x in run(["dpkg-query", "-W", "-f", "${Conffiles}", n], 20)[1].splitlines() if x.strip().startswith("/etc/")]
-        kept = {f: core.raw(f) for f in files if os.path.isfile(f) and not os.path.islink(f) and os.path.getsize(f) < 1 << 20}
+        kept, rid, left = [], None, ""
+        for f in files:
+            if os.path.islink(f):
+                kept.append({"at": f, "link": os.readlink(f)})
+            elif os.path.isfile(f) and os.path.getsize(f) <= 16 << 20:
+                s = os.stat(f)
+                kept.append({"at": f, "text": core.raw(f), "mode": s.st_mode & 0o7777, "own": [s.st_uid, s.st_gid]})
+            elif os.path.lexists(f):
+                left = f
+        if left:        # what cannot be kept is not thrown away
+            failed.append({"id": n, "key": "err.failed", "a": {"why": left}})
+            continue
         if kept:
-            journal().add(n, "conffiles", {"at": n, "files": kept}, "remove")
+            qid = f"{time.strftime('%Y%m%d')}-{secrets.token_hex(4)}"
+            (remove._box() / qid).mkdir(parents=True, mode=0o700)
+            core.save(remove._box() / qid / "kept.json", kept)
+            rid = journal().add(n, "conffiles", {"at": qid, "name": n}, "remove")
         code, text = run(["dpkg", "--purge", n], 120, env={"DEBIAN_FRONTEND": "noninteractive"})
         if code:
+            journal().undo(ids=[rid] if rid else [])
             failed.append({"id": n, "key": "err.failed", "a": {"why": text[-160:]}})
         else:
             done += 1
@@ -180,10 +195,29 @@ def _purge(names):
 
 @undoes("conffiles")
 def _settings_back(d):
-    for f, text in d["files"].items():
-        if f.startswith("/etc/") and ".." not in f and not os.path.lexists(f):
-            os.makedirs(os.path.dirname(f), exist_ok=True)
-            core.put_raw(f, text)
+    box = remove._box() / d["at"]
+    kept = core.load(box / "kept.json", [])
+    if not kept:        # it is not there, or it cannot be read: what there is in the box is not thrown away
+        raise Refused("err.lost")
+    there = ""
+    for k in kept:
+        f = k["at"]
+        if not f.startswith("/etc/") or ".." in f:
+            continue
+        if os.path.lexists(f):
+            same = os.path.islink(f) and os.readlink(f) == k["link"] if "link" in k else os.path.isfile(f) and not os.path.islink(f) and core.raw(f) == k["text"]
+            there = there if same else f
+            continue
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        if "link" in k:
+            os.symlink(k["link"], f)
+            continue
+        core.put_raw(f, k["text"], 0o600)
+        os.chown(f, *k["own"])
+        os.chmod(f, k["mode"])
+    if there:       # the program was installed again and has others: the ones that were kept are not burnt without saying it
+        raise Refused("err.there", name=there)
+    remove._burn(box)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------- Windows
@@ -277,7 +311,7 @@ def _mac(side):
     for d in ("Containers", "Caches", "Preferences", "Saved Application State", "HTTPStorages", "WebKit", "Application Scripts"):
         for e in remove._list(lib / d):
             i = re.sub(r"\.(plist|savedState|binarycookies)$", "", e.name)
-            if not re.fullmatch(r"[A-Za-z][\w-]*(\.[\w-]+){2,}", i) or i.startswith(("com.apple.", "group.", "systemgroup.")) or ".".join(i.split(".")[:2]) in makers:
+            if not re.fullmatch(r"[A-Za-z][\w-]*(\.[\w-]+){2,}", i) or i.startswith(("com.apple.", "group.", "systemgroup.", "org.cups.")) or ".".join(i.split(".")[:2]) in makers:
                 continue
             if i not in seen:      # Spotlight knows whether that program is anywhere else in the disk
                 code, text = run(["mdfind", f"kMDItemCFBundleIdentifier == '{i}'"], 15)

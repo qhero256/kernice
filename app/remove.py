@@ -8,16 +8,18 @@ are taken; those of the system, those shared by several programs and the documen
 from __future__ import annotations
 
 import contextlib
+import errno
+import ntpath
 import os
 import plistlib
 import re
 import secrets
-import shutil
 import time
 from pathlib import Path
 
 import core
-from core import HOME, MAC, STATE, USER, WIN, WINDIR, Refused, action, is_admin, journal, load, ok, ps, psj, read, run, save, size_of, tool, undoes, who
+from core import HOME, LINUX, MAC, STATE, USER, WIN, WINDIR, Refused, action, is_admin, journal, load, ok, ps, psj, read, run, save, size_of, tool, undoes, who
+from reach import doors, move, scrap
 
 if WIN:
     import winreg
@@ -35,14 +37,20 @@ virtualstore crashdumps diagnostics d3dscache history peernetworking publishers 
 gnome kde plasma cinnamon xfce mate gtk qt x11 dconf pulse pipewire systemd dbus autostart menus ssh gnupg gnupg2 pki certs keyrings nautilus nemo thunar dolphin mime fontconfig ibus fcitx python perl ruby node npm
 library applicationsupport preferences containers groupcontainers caches logs launchagents launchdaemons com org net io dell hp lenovo asus acer msi samsung logitech corsair razer steam kernice policies classes
 wow6432node clients registeredapplications android flatpak snap nix docker""".split())
-DESKTOP = re.compile(r"^(sudo|bash|apt|dpkg|snapd|flatpak|systemd|init|libc6|grub|shim|linux-(image|generic|modules|headers|base)|network-?manager(-gnome|-applet)?|nm-applet|wpasupplicant|xorg|xserver-xorg|wayland|lightdm|gdm3?|sddm|slick-greeter|"
-                     r"cinnamon|gnome-(shell|session|control-center|settings-daemon)|kde-plasma|plasma-(desktop|workspace)|kwin|mate-(desktop|panel|session)|xfce4(-panel|-session)?|xfwm4|muffin|mutter|marco|"
+DESKTOP = re.compile(r"(?i)^(sudo|bash|apt|dpkg|snapd|flatpak|systemd|init|libc6|grub2?(-.+)?|shim(-.+)?|linux(-(image|generic|modules|headers|base|lts|zen|hardened))?|network-?manager(-gnome|-applet)?|nm-applet|wpasupplicant|xorg|xserver-xorg|wayland|lightdm|gdm3?|sddm|slick-greeter|"
+                     r"cinnamon|gnome-(shell|session|control-center|settings-daemon)|kde-plasma|plasma[56]?-(desktop|workspace|session.*)|kwin[56]?|patterns-.+|kernel(-core|-modules.*|-default.*)?|glibc|rpm|dnf[45]?|yum|zypper|libzypp|pacman|filesystem|basesystem|setup|dracut|xorg-x11-server(-xorg)?|mate-(desktop|panel|session)|xfce4(-panel|-session)?|xfwm4|muffin|mutter|marco|"
                      r"(ubuntu|kubuntu|xubuntu|lubuntu|mint-meta|task|gnome|kde|cosmic|pop)-(desktop|core|cinnamon|mate|xfce|standard|full|session)|mint-meta.*|task-.*|pipewire|pulseaudio|polkitd?|policykit.*|dbus|"
                      r"cryptsetup|lvm2|ubiquity|casper|initramfs-tools|udev|login|passwd|mount|util-linux|coreutils|python3(\.\d+)?|perl|kernice)$")
 
 
 def norm(s):
     return re.sub(r"[\W_]+", "", str(s).lower())
+
+
+def alike(name, *others):
+    """Does it have the name of any of these, or a piece of it?"""
+    a = norm(name)
+    return len(a) > 2 and any(len(b) > 2 and (a in b or b in a) for b in map(norm, others))
 
 
 def bare(name):
@@ -120,6 +128,7 @@ def _linux_apps():
                 owned[f], info[m[1]] = m[1], [m[1], m[2], "0", "", "", ""]
     else:
         kind = ""
+    runs = {f: re.sub(r'^(?:env\s+(?:\S+=\S*\s+)*)?"?([^"\s]+).*', r"\1", v["Exec"]) for f, v in files.items()}
     for f, v in files.items():
         pack = owned.get(f, "")
         if pack:
@@ -130,12 +139,13 @@ def _linux_apps():
             row = out.setdefault(f, {"id": f"file:{f}", "name": v["Name"], "version": "", "maker": "", "size": 0, "date": "", "icon": v.get("Icon", ""), "side": "user", "names": [], "needed": False, "fixed": False, "dir": "", "cmd": ""})
         else:
             continue
-        exe = re.sub(r'^(?:env\s+(?:\S+=\S*\s+)*)?"?([^"\s]+).*', r"\1", v["Exec"])
+        exe = runs[f]
+        own = alike(os.path.basename(exe), Path(f).stem, v["Name"], v["English"], v.get("StartupWMClass", ""), pack)      # «uv run my-thing»: uv is not my-thing
         row.setdefault("said", v["Comment"])
         row.setdefault("also", v["English"])
         row.setdefault("sorts", v.get("Categories", ""))
-        row["names"] += [Path(f).stem, os.path.basename(exe), v.get("StartupWMClass", ""), v["Name"], v["English"]]
-        if not pack and exe.startswith(str(HOME)):
+        row["names"] += [Path(f).stem, os.path.basename(exe) if own else "", v.get("StartupWMClass", ""), v["Name"], v["English"]]
+        if not pack and own and exe.startswith(str(HOME) + os.sep) and list(runs.values()).count(exe) == 1:
             row["dir"] = exe
     for line in run(["flatpak", "list", "--app", "--columns=application,name,version,size,installation,origin,description"], 30)[1].splitlines() if tool("flatpak") else []:
         r = (line.split("\t") + [""] * 7)[:7]
@@ -207,7 +217,7 @@ def may_take(path, side):
     """Is this a place something can be taken from? Its real place is what counts, not what it says."""
     path = os.path.normpath(str(path))
     parent = os.path.dirname(path)
-    if not os.path.isabs(path) or os.path.normcase(os.path.realpath(parent)) != os.path.normcase(parent) or not os.path.lexists(path):
+    if not os.path.isabs(path) or os.path.normcase(os.path.realpath(parent)) != os.path.normcase(parent) or not os.path.lexists(path) or os.path.ismount(path):
         return False
     everywhere = [os.path.normcase(b) for s in ("root", "user") for b, _ in bases(s)] + [os.path.normcase(p) for p in (str(HOME), str(who()[2]), str(WINDIR), str(core.INSTALLED), str(STATE), str(USER)) if p]
     here = os.path.normcase(path)
@@ -242,23 +252,24 @@ def names_of(a):
 def precious(path):
     """Does it keep something that nobody can make again (passwords, mail, wallets)? Then it is shown apart and never chosen alone."""
     todo, seen = [str(path)], 0
-    while todo and seen < 20000:
+    while todo and seen < 60000:
         for e in _list(todo.pop()):
             seen += 1
             n = e.name.lower()
-            if n in ("wallet.dat", "key4.db", "key3.db", "login data", "wallets", "keystore", "mail", "imapmail", "default_wallet") or n.endswith((".kdbx", ".kdb", ".wallet", ".pst", ".mbox")):
+            if n in ("wallet.dat", "key4.db", "key3.db", "login data", "wallets", "keystore", "mail", "imapmail", "default_wallet") or n.endswith((".kdbx", ".kdb", ".wallet", ".pst", ".ost", ".mbox", ".anki2", ".qcow2", ".vdi", ".vmdk", ".vhdx", ".sav", ".srm", ".psafe3", ".gnucash")):
                 return True
             with contextlib.suppress(OSError):
                 if e.is_dir(follow_symlinks=False):
                     todo.append(e.path)
-    return False
+    return bool(todo)       # there was no time to look at it all: it is not said that there is nothing
 
 
 def leftovers(a, others=None):
     """What stays after taking a program out: [{kind, at, size, sure, side}]"""
     names, maker = names_of(a)
     others = others if others is not None else [x for x in apps() if x["id"] != a["id"]]
-    taken, used = set().union(*(names_of(x)[0] for x in others)) if others else set(), [os.path.normcase(os.path.normpath(x["dir"])) for x in others if x["dir"]]
+    taken, used = set().union(*(names_of(x)[0] for x in others)) if others else set(), sorted({os.path.normcase(os.path.normpath(p)) for x in others for p in _homes(x) if p})
+    longer = [x["bundle"].lower() for x in others if x.get("bundle") and x["bundle"].lower().startswith(str(a.get("bundle") or "?").lower())]
     names -= taken      # a name another installed program also has does not say whose the folder is
     out, seen = [], set()
 
@@ -279,7 +290,7 @@ def leftovers(a, others=None):
                 plain = norm(re.sub(r"\.(desktop|lnk|list|sources|repo|gpg|asc|plist|savedState|binarycookies)$", "", e.name, flags=re.I))
                 if stem in names or plain in names:
                     put(e.path, side, True)
-                elif MAC and a.get("bundle") and re.match(re.escape(a["bundle"]) + r"[.\-]", e.name):
+                elif MAC and a.get("bundle") and re.match(re.escape(a["bundle"]) + r"[.\-]", e.name) and not e.name.lower().startswith(tuple(longer)):      # «com.google.Chrome.canary» is another one
                     put(e.path, side, True)
                 elif deep > 1 and maker and stem == maker and e.is_dir(follow_symlinks=False):
                     inside = _list(e.path)
@@ -293,10 +304,17 @@ def leftovers(a, others=None):
                     put(e.path, side, False, "lf.looks")       # it looks like it: it is shown, but not marked
     for p in load(USER / "traces" / f"{norm(a['name'])}.json", []):      # what we saw it write when it was installed
         for side in ("root", "user"):
-            put(p, side, True, "lf.traces")
+            put(p, side, norm(os.path.splitext(os.path.basename(p))[0].lstrip(".")) not in taken, "lf.traces")       # another program may have been opened at the same time
     if WIN:
-        out += _registry(a, names, maker)
+        out += _registry(a, names, maker, used)
     return sorted(out, key=lambda x: (not x["sure"], -x["size"]))
+
+
+def _homes(a):
+    """The folders a program lives in: many do not say it, but the order that takes them away or their icon does."""
+    icon = os.path.expandvars(re.sub(r",\s*-?\d+\s*$", "", a.get("icon") or "").strip('" ')) if WIN else ""
+    said = [ntpath.dirname(p) for p in (uninstaller(a["cmd"])[0], icon) if ntpath.isabs(p)] if WIN else []
+    return [a["dir"], *(p for p in said if ntpath.dirname(p) != p)]
 
 
 def _list(folder):
@@ -307,21 +325,22 @@ def _list(folder):
         return []
 
 
+LOCKED = set("microsoft windows classes policies clients registeredapplications wow6432node odbc khronos".split())       # nothing that hangs from these is of one program alone
 KEY = re.compile(r"(?i)HK(?:CU|LM)\\SOFTWARE\\(?:WOW6432Node\\)?([^\\]+)(?:\\([^\\]+))?$")
 PATHS = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
 MENU = re.compile(r"(?i)HK(?:CU|LM)\\SOFTWARE\\Classes\\(?:\*|Directory|Folder|Drive|AllFileSystemObjects|Directory\\Background)\\shellex\\ContextMenuHandlers\\[^\\]+$")
 
 
-def _registry(a, names, maker):
+def _registry(a, names, maker, used=()):
     out = []
 
     def put(kind, at, side, sure=True, why="lf.points", **more):
         out.append({"kind": kind, "at": at, "size": 0, "sure": sure, "side": side, "why": why, **more})
     for hive, side in ((r"HKCU\SOFTWARE", "user"), (r"HKLM\SOFTWARE", "root"), (r"HKLM\SOFTWARE\WOW6432Node", "root")):
         for k in win.subkeys(hive):
-            if norm(k) in names:
+            if norm(k) in names and norm(k) not in LOCKED:
                 put("key", f"{hive}\\{k}", side, why="lf.name")
-            elif norm(k) == maker and maker:
+            elif norm(k) == maker and maker and maker not in LOCKED:
                 for sub in win.subkeys(f"{hive}\\{k}"):
                     if norm(sub) in names:
                         put("key", f"{hive}\\{k}\\{sub}", side, why="lf.name")
@@ -329,7 +348,7 @@ def _registry(a, names, maker):
     if len(folder) > 8 and (may_take(a["dir"], "root") or may_take(a["dir"], "user") or not os.path.exists(a["dir"])) and folder.count(os.sep) > 1:
         def inside(command):
             text = os.path.normcase(os.path.expandvars(re.sub(r"^\\\?\?\\", "", str(command or "")))).lstrip('" ')
-            return text.startswith(folder + os.sep)
+            return text.startswith(folder + os.sep) and not any(text.startswith(u + os.sep) for u in used)
         for k in win.subkeys(PATHS):
             if inside(win.get(f"{PATHS}\\{k}", "")):
                 put("key", f"{PATHS}\\{k}", "root")
@@ -338,7 +357,7 @@ def _registry(a, names, maker):
                 if inside(v):
                     put("value", hive + r"\SOFTWARE\Microsoft\Windows\CurrentVersion\Run", side, name=n)
         for s in win.subkeys(win.SERVICES):
-            if inside(win.get(f"{win.SERVICES}\\{s}", "ImagePath")):
+            if inside(win.get(f"{win.SERVICES}\\{s}", "ImagePath")) and _spare(s):
                 put("service", s, "root")
         for t in psj("Get-ScheduledTask | ForEach-Object { $t=$_; $_.Actions | Where-Object Execute | ForEach-Object { [pscustomobject]@{At=$t.TaskPath+$t.TaskName; Do=$_.Execute} } }", 60):
             if inside(t["Do"]):
@@ -347,6 +366,13 @@ def _registry(a, names, maker):
     if kind == "reg" and win.values(f"{VIEWS[int(n)][0]}{UNINSTALL}\\{k}", VIEWS[int(n)][1]):
         put("entry", a["id"], a["side"])
     return out
+
+
+def _spare(service):
+    """Is it only a program, and not of Windows? A driver is never taken: without some of them the PC does not start, and there would be no way back."""
+    v = win.values(f"{win.SERVICES}\\{service}")
+    image = os.path.normcase(os.path.expandvars(re.sub(r'^"?(\\\?\?\\)?', "", str(v.get("ImagePath") or ""))))
+    return v.get("Type") in (16, 32, 272, 288) and bool(re.match(r"[a-z]:\\", image)) and os.path.normcase(str(WINDIR)) not in image
 
 
 # ------------------------------------------------------------------------------------------------------------------------- quarantine
@@ -373,14 +399,12 @@ def quarantine(name, items, side):
                 if not may_take(at, side):
                     raise OSError("not allowed")
                 size = size_of(at)
-                rows.append({"kind": "file", "at": at, "in": str(n)})
-                save(box / "list.json", rows)      # first it is written, then it is moved: a power cut loses nothing
-                shutil.move(at, box / str(n))
+                _aside(at, box, rows, str(n), side)
                 freed += size
             elif WIN and kind == "key":
                 m = KEY.match(at)
                 own_path = at.lower().startswith(PATHS.lower() + "\\") and at.count("\\") == PATHS.count("\\") + 1
-                if not own_path and not MENU.match(at) and (not m or norm(m[2] or m[1]) in SHARED) or at[:4] != ("HKLM" if side == "root" else "HKCU"):
+                if not own_path and not MENU.match(at) and (not m or norm(m[1]) in LOCKED or norm(m[2] or m[1]) in SHARED) or at[:4] != ("HKLM" if side == "root" else "HKCU"):
                     raise OSError("not allowed")
                 _export(at, box / f"{n}.reg", "/reg:64")
                 rows.append({"kind": "reg", "at": at, "in": f"{n}.reg"})
@@ -399,12 +423,11 @@ def quarantine(name, items, side):
             elif WIN and kind == "value" and re.fullmatch(r"(?i)HK(CU|LM)\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", at):
                 old = win.get(at, str(i.get("name")))
                 if isinstance(old, str):
-                    rows.append({"kind": "value", "at": at, "name": i["name"], "old": old})
+                    rows.append({"kind": "value", "at": at, "name": i["name"], "old": old, "type": win.kind(at, i["name"])})
                     save(box / "list.json", rows)
                     win.drop(at, i["name"])
             elif WIN and kind == "service" and side == "root" and re.fullmatch(r"[^\\/\"]{1,120}", at):
-                image = os.path.normcase(os.path.expandvars(str(win.get(f"{win.SERVICES}\\{at}", "ImagePath") or "")))
-                if not image or os.path.normcase(str(WINDIR)) in image:
+                if not _spare(at):
                     raise OSError("not allowed")
                 _export(f"{win.SERVICES}\\{at}", box / f"{n}.reg")
                 rows.append({"kind": "reg", "at": f"{win.SERVICES}\\{at}", "in": f"{n}.reg"})
@@ -420,57 +443,108 @@ def quarantine(name, items, side):
                 rows.append({"kind": "task", "at": at, "in": f"{n}.xml"})
                 save(box / "list.json", rows)
                 run(["schtasks", "/delete", "/tn", at, "/f"], 40)
+        except Refused as e:
+            failed.append({"id": at, "key": e.key, "a": e.args_})
         except (OSError, ValueError, KeyError, IndexError) as e:
             failed.append({"id": at, "key": "err.failed", "a": {"why": str(e)[:160]}})
     if rows:
         journal().change(note, {"at": qid, "size": freed, "n": len(rows)})
     else:
         journal().drop(note)
-        shutil.rmtree(box, ignore_errors=True)
+        _burn(box)
     return len(rows), freed, failed
+
+
+def _aside(at, box, rows, name, side):
+    """Moves one thing into the box, whole or not at all: a copy cut in half could be the only one. First it is written, then it is moved."""
+    called = os.path.basename(at)
+    if doors(at):
+        raise Refused("err.mounted", name=called)
+    for n in range(2):
+        import stuck
+        to = Path(stuck.corner(at)) if n else box / name        # the second time, in a corner of its own disk
+        rows.append({"kind": "file", "at": at, "in": str(to) if n else name})
+        try:
+            save(box / "list.json", rows)
+            return move(at, to)
+        except OSError as e:
+            if not os.path.lexists(to):
+                rows.pop()
+                with contextlib.suppress(OSError):
+                    save(box / "list.json", rows)
+            if e.errno != errno.EXDEV:
+                raise Refused("err.inuse", name=called) if WIN and getattr(e, "winerror", 0) in (5, 32, 33) or e.errno == errno.EBUSY else e from None
+            if side != "root" or n:
+                raise Refused("err.otherdisk", name=called) from None
 
 
 @undoes("quarantine")
 def _bring_back(d):
     if not re.fullmatch(r"\d{8}-[0-9a-f]{8}", d["at"]):
         raise OSError("?")
-    box, bad = _box() / d["at"], []
+    box, bad, left = _box() / d["at"], [], []
     rows = load(box / "list.json", [])
+    if not rows and (d.get("n") or _inside(box)):
+        raise Refused("err.lost")       # nothing is said to be back, nor deleted, without knowing what it was
     for r in reversed(rows):
         try:
-            if r["kind"] == "file" and os.path.lexists(box / r["in"]):
-                if os.path.lexists(r["at"]):
-                    raise OSError(f"{r['at']} exists")
-                os.makedirs(os.path.dirname(r["at"]), exist_ok=True)
-                shutil.move(str(box / r["in"]), r["at"])
+            if r["kind"] == "file":
+                if os.path.lexists(box / r["in"]):
+                    move(box / r["in"], r["at"])
+                elif not os.path.lexists(r["at"]):
+                    raise Refused("err.lost")
             elif r["kind"] == "reg":
                 if not ok(["reg", "import", str(box / r["in"]), r.get("bits", "/reg:64")], 60):
                     raise OSError(r["at"])
             elif r["kind"] == "value":
-                win.put(r["at"], r["name"], r["old"], win.SZ)
+                win.put(r["at"], r["name"], r["old"], r.get("type") or win.SZ)
             elif r["kind"] == "task" and not ok(["schtasks", "/create", "/tn", r["at"], "/xml", str(box / r["in"]), "/f"], 40):
                 raise OSError(r["at"])
-        except OSError as e:
-            bad.append(str(e))
+        except FileExistsError:
+            bad.append(Refused("err.there", name=os.path.basename(r["at"])))
+            left.insert(0, r)
+        except (OSError, Refused) as e:
+            bad.append(e)
+            left.insert(0, r)
     if bad:
-        raise OSError("; ".join(bad)[:200])
-    shutil.rmtree(box, ignore_errors=True)
+        save(box / "list.json", left)       # the next time, only what is missing
+        raise next((e for e in bad if isinstance(e, Refused)), bad[0])
+    if not _inside(box):
+        _burn(box)
 
 
-def expire():
+def _inside(box):
+    """What there is of the person in a box: everything but the notes."""
+    with contextlib.suppress(OSError):
+        return [n for n in os.listdir(box) if n.isdigit()]
+    return []
+
+
+def _burn(box):
+    """A box and what it kept in other disks, out for good. Did it all go?"""
+    with contextlib.suppress(OSError, Refused):
+        for r in load(box / "list.json", []):
+            if r["kind"] == "file" and os.path.isabs(r["in"]):
+                scrap(r["in"])
+        scrap(box)
+        return True
+    return False
+
+
+def expire(days=KEEP_DAYS):
     """What has been 30 days in quarantine goes for good. Each side cleans its own."""
-    j, limit = journal(), time.time() - KEEP_DAYS * 86400
-    old = [r for r in j.all() if r["kind"] == "quarantine" and r["t"] < limit]
-    for r in old:
-        if re.fullmatch(r"\d{8}-[0-9a-f]{8}", r["data"]["at"]):
-            shutil.rmtree(_box() / r["data"]["at"], ignore_errors=True)
-    if old:
-        gone = {r["id"] for r in old}
-        for i in gone:
-            j.drop(i)
+    j = journal()
+    for r in [*j.ripe("quarantine", days), *j.ripe("conffiles", days)]:
+        if re.fullmatch(r"\d{8}-[0-9a-f]{8}", r["data"]["at"]) and _burn(_box() / r["data"]["at"]):
+            j.drop(r["id"])
 
 
 # ------------------------------------------------------------------------------------------------------------------- taking it out
+def _vital(names):
+    """Is any of them a piece of the system? Perl and Python are when something needs them, not when they came with a program and nobody else uses them."""
+    return any(DESKTOP.match(p.split(":")[0]) and not re.match(r"(perl|python3(\.\d+)?)(:|$)", p) for p in names)
+
+
 def _removed(text):
     return re.findall(r"^(?:Remv|Purg) (\S+)", text, re.M)
 
@@ -488,26 +562,69 @@ def plan(a):
         before = set(_removed(run(["apt-get", "-s", "autoremove"], 60)[1]))
         after = set(_removed(run(["apt-get", "-s", "--auto-remove", "purge", name], 60)[1]))
         orphans = sorted(after - before - set(gone) - {name})
-        return {"with": sorted(set(gone)), "orphans": [] if any(DESKTOP.match(p.split(":")[0]) for p in orphans) else orphans}
-    if kind == "rpm" and tool("dnf"):
-        text = run(["dnf", "-q", "remove", "--assumeno", name], 90)[1]
-        gone = [m for m in re.findall(r"^ (\S+)\s+(?:x86_64|noarch|aarch64|i686)\s", text, re.M) if m != name]
-        if DESKTOP.match(name) or any(DESKTOP.match(p) for p in gone):
-            raise Refused("err.drags", names=", ".join(gone[:6]))
-        return {"with": gone, "orphans": []}
+        return {"with": sorted(set(gone)), "orphans": [] if _vital(orphans) else orphans}
+    if kind == "rpm":
+        gone, told = _needing(name), _told(name)
+        if is_admin() and not told:
+            raise Refused("err.failed", why=name)       # what is not known is not done
+        more = told - {name, *gone}
+        if DESKTOP.match(name) or any(DESKTOP.match(p) for p in gone) or len(gone) > 25 or more and not tool("dnf"):
+            raise Refused("err.drags", names=", ".join([*gone, *sorted(more)][:6]) or name)
+        alone = sorted(more if tool("dnf") else _told(name, ["--clean-deps"]) - {name, *gone})
+        return {"with": gone, "orphans": [] if _vital(alone) else alone}
     if kind == "pacman":
         code, text = run(["pacman", "-Rs", "--print", "--print-format", "%n", name], 30)
-        if code or DESKTOP.match(name) or any(DESKTOP.match(p) for p in text.split()):
+        if code or DESKTOP.match(name) or _vital(text.split()):
             raise Refused("err.drags", names=text[-160:])
         return {"with": [], "orphans": [p for p in text.split() if p != name]}
     return {"with": [], "orphans": []}
+
+
+def _needing(name):
+    """The installed packages that cannot be without this one, all the way up. rpm tells anybody; dnf and zypper, often only the administrator."""
+    gone = [name]
+    for _ in range(20):
+        code, text = run(["rpm", "-e", "--test", "--allmatches", *gone], 60)
+        more = {m.rsplit("-", 2)[0] for m in re.findall(r"is needed by \(installed\) (\S+)", text)} - set(gone)
+        if not more:
+            if code and "is needed by" not in text and "lock" not in text:
+                break
+            return sorted(gone[1:])
+        gone += sorted(more)
+    raise Refused("err.failed", why=text[-160:])
+
+
+def _told(name, more=()):
+    """All that the package manager would take away, or nothing if it does not say."""
+    if tool("dnf"):
+        text = run(["dnf", "--setopt=clean_requirements_on_remove=True", "remove", "--assumeno", name], 120)[1]
+        return set(re.findall(r"^ (\S+)\s+(?:x86_64|noarch|aarch64|i[3-6]86|armv7hl|ppc64le|s390x|riscv64)\s", text, re.M))
+    text = run(["zypper", "--xmlout", "-n", "remove", *more, "--dry-run", name], 120)[1]
+    part = re.search(r"<to-remove>(.*?)</to-remove>", text, re.S)
+    if re.search(r"<to-(?!remove)[\w-]+>", text):       # it would also put or change others
+        return set()
+    return set(re.findall(r'<solvable [^>]*?\bname="([^"]+)"', part[1])) if part else set()
+
+
+def _closed(args):
+    """dnf 4 and zypper only tell the administrator what came with a program and would be left alone."""
+    return LINUX and str(args.get("id")).startswith("rpm:") and not os.path.realpath(tool("dnf") or "").endswith("dnf5")
+
+
+@action("remove_plan", "root")
+def _plan_root(_ctx, args):
+    return {"orphans": plan(find(args.get("id")))["orphans"]} if _closed(args) else {}
 
 
 @action("remove_plan", "user")
 def _plan(ctx, args):
     a = find(args.get("id"))
     ctx.say("rm.look", name=a["name"])
-    return {"app": a, **plan(a)}
+    p = plan(a)
+    return {"app": a, "with": p["with"], "orphans": [] if _closed(args) else p["orphans"]}
+
+
+core.needs_root("remove_plan", _closed)
 
 
 @action("remove", "root")
@@ -525,14 +642,29 @@ def _remove_root(ctx, args):
     if kind == "app":
         n, size, failed = quarantine(a["name"], [{"kind": "file", "at": name}], "root")
         if failed or not n:
-            raise Refused("err.failed", why=str(failed)[:160])
+            raise Refused(failed[0]["key"], **failed[0]["a"]) if failed else Refused("err.changed")
         return {"removed": True}
-    cmd = {"apt": ["apt-get", "-y", "purge", name, *p["orphans"]], "rpm": ["dnf" if tool("dnf") else "zypper", "-y" if tool("dnf") else "-n", "remove", name], "pacman": ["pacman", "-Rns", "--noconfirm", name],
-           "snap": ["snap", "remove", "--purge", name], "flatpak": ["flatpak", "uninstall", "--system", "-y", "--noninteractive", name.partition(":")[2]]}[kind]
+    alone = [n for n in p["orphans"] if n in args.get("orphans", [])]       # and what is left alone, too
+    every = alone and len(alone) == len(p["orphans"])
+    rpm = ["dnf", "-y", f"--setopt=clean_requirements_on_remove={bool(every)}", "remove", name] if tool("dnf") else ["zypper", "-n", "remove", *(["--clean-deps"] if every else []), name]
+    cmd = {"apt": ["apt-get", "-y", "purge", name, *alone], "rpm": rpm, "pacman": ["pacman", "-Rns" if every else "-Rn", "--noconfirm", name],
+           "snap": ["snap", "remove", name], "flatpak": ["flatpak", "uninstall", "--system", "-y", "--noninteractive", name.partition(":")[2]]}[kind]
     code, text = run(cmd, 1800, env=quiet, line=ctx.line)
     if code:
         raise Refused("err.failed", why=text[-200:])
     return {"removed": True}
+
+
+def uninstaller(cmd):
+    """(program, the rest) of the order that a program left in Windows for taking it away; no program if it is not there any more."""
+    m = re.match(r'\s*"([^"]+)"\s*(.*)$', cmd) or re.match(r"\s*(.+?\.(?:exe|cmd|bat|msi))\b\s*(.*)$", cmd, re.I)
+    exe, rest = (os.path.expandvars(m[1]), m[2]) if m else ("", "")
+    if not ntpath.isabs(exe) or not os.path.isfile(exe):
+        m = re.match(r'\s*"?([\w.-]+)"?(?:\s+(.*))?$', cmd)       # only a name, without its folder: «MsiExec.exe …», «RunDll32 …». It is one of Windows
+        exe, rest = (tool(m[1]) or "", m[2] or "") if m else ("", "")
+    if ntpath.basename(exe).lower().startswith("msiexec"):
+        rest = re.sub(r"(?i)(^|\s)/I(?=\s*\{)", r"\1/X", rest)
+    return (exe, rest) if exe else ("", "")
 
 
 @action("remove", "user")
@@ -547,11 +679,12 @@ def _remove_user(ctx, args):
         a = find(args["id"])
         if a["side"] == "root":
             return {}
-        items = [{"kind": "file", "at": p} for p in ([name] if kind == "app" else [name, a["dir"]]) if p]
+        stays = a["dir"] if kind == "file" and a["dir"] and not may_take(a["dir"], "user") else ""        # a program among the downloads: only its owner touches that
+        items = [{"kind": "file", "at": p} for p in ([name] if kind == "app" else [name, a["dir"]]) if p and p != stays]
         _, _, failed = quarantine(a["name"], items, "user")
         if failed:
-            raise Refused("err.failed", why=failed[0]["a"]["why"])
-        return {"removed": True}
+            raise Refused(failed[0]["key"], **failed[0]["a"])
+        return {"removed": True, "stays": stays}
     if not WIN:
         return {}
     a = find(args["id"])
@@ -561,12 +694,11 @@ def _remove_user(ctx, args):
         if not text.strip().endswith("gone"):
             raise Refused("err.failed", why=text[-200:])
         return {"removed": True}
-    m = re.match(r'\s*"([^"]+)"\s*(.*)$', a["cmd"]) or re.match(r"\s*(.+?\.(?:exe|cmd|bat|msi))\b\s*(.*)$", a["cmd"], re.I)
-    if not m or not (os.path.isfile(os.path.expandvars(m[1])) or m[1].lower().startswith("msiexec")):
+    exe, line = uninstaller(a["cmd"])
+    if not exe:
         return {"removed": False, "broken": True}       # its uninstaller is not there any more: what is left is taken by hand
     ctx.say("rm.follow")
-    line = re.sub(r"(?i)(^|\s)/I(?=\s*\{)", r"\1/X", m[2]) if "msiexec" in m[1].lower() else m[2]
-    ps("$a=@{FilePath=$env:K_EXE;Wait=$true}; if($env:K_ARGS){$a.ArgumentList=$env:K_ARGS}; Start-Process @a", 3600, K_EXE=os.path.expandvars(m[1]), K_ARGS=line)
+    ps("$a=@{FilePath=$env:K_EXE;PassThru=$true}; if($env:K_ARGS){$a.ArgumentList=$env:K_ARGS}; $p=Start-Process @a; $null=$p.Handle; $p.WaitForExit()", 3600, K_EXE=exe, K_ARGS=line)
     _, n, k = a["id"].split(":", 2)
     hive, view = VIEWS[int(n)]
     for _ in range(600):         # many uninstallers copy themselves to another place, go on there and say they have finished
@@ -617,15 +749,28 @@ core.needs_root("remove", lambda a: not WIN and not re.match(r"(file:|flatpak:us
 
 
 # ------------------------------------------------------------------------------------------------------- watching an installation
+CROWD = "many:"
+
+
 def photo():
+    """Every folder and what is in it. Of one with thousands of things only that is written, and nothing is said of its inside."""
     out = set()
     for side in ("root", "user"):
         for b, deep in bases(side):
             for e in _list(b):
                 out.add(e.path)
                 if deep > 1 and e.is_dir(follow_symlinks=False):
-                    out.update(i.path for i in _list(e.path)[:400])
+                    inside = _list(e.path)
+                    out.update([CROWD + e.path] if len(inside) > 2000 else [i.path for i in inside])
     return out
+
+
+def arrived(old, now):
+    """What there is now and there was not before."""
+    crowds = {p[len(CROWD):] for p in old | now if p.startswith(CROWD)}
+    paths = [p for p in sorted(now - old) if not p.startswith(CROWD) and os.path.dirname(p) not in crowds]
+    new = set(paths)
+    return [p for p in paths if os.path.dirname(p) not in new]
 
 
 @action("watch", "user")
@@ -637,8 +782,7 @@ def watch(ctx, args):
         return {"watching": True}
     old, rows = set(load(before, [])), apps()
     new = [a for a in rows if f"id:{a['id']}" not in old] if old else []
-    paths = sorted(photo() - old) if old else []
-    paths = [p for p in paths if not any(p.startswith(q + os.sep) for q in paths)]
+    paths = arrived(old, photo()) if old else []
     if len(new) == 1:         # with several at once it is not known whose is each thing
         save(USER / "traces" / f"{norm(new[0]['name'])}.json", paths)
     with contextlib.suppress(OSError):

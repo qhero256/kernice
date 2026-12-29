@@ -10,24 +10,16 @@ import contextlib
 import os
 import re
 import secrets
-import shutil
 import stat
-import time
 from pathlib import Path
 
 import core
 from core import LINUX, MAC, STATE, WIN, Refused, action, journal, load, needs_root, ok, run, save, tool, undoes
+from reach import doors, long, loosen, move, plain, scrap, true
 from shred import forbidden
 
 WAIT = STATE / "stuck.json"      # what goes at the next start
-
-
-def long(path):
-    """The form in which Windows accepts anything: names that end in a point or a space, «con», «aux» or a path of thousands of letters."""
-    path = str(path)
-    if not WIN or path.startswith("\\\\?\\"):
-        return path
-    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+PENDING = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager"
 
 
 def _paths(args):
@@ -36,7 +28,7 @@ def _paths(args):
         if not isinstance(p, str) or "\0" in p or not os.path.isabs(p) or ".." in re.split(r"[\\/]", p):
             continue
         p = p.rstrip("/") if not WIN else p.rstrip("\\/") if len(p) > 3 else p      # normpath would take away the final point that makes it impossible
-        if os.path.lexists(long(p)):
+        if os.path.lexists(long(p)) and os.path.normcase(p) not in map(os.path.normcase, out):
             out.append(p)
     return out
 
@@ -55,8 +47,8 @@ def holders(path):
                 with contextlib.suppress(OSError):
                     at = os.readlink(f"/proc/{pid}/{what}")
                     hit = hit or at == real or at.startswith(real + "/")
-            with contextlib.suppress(OSError):
-                for fd in os.scandir(f"/proc/{pid}/fd"):
+            with contextlib.suppress(OSError), os.scandir(f"/proc/{pid}/fd") as fds:
+                for fd in fds:
                     with contextlib.suppress(OSError):
                         at = os.readlink(fd.path)
                         if at == real or at.startswith(real + "/"):
@@ -84,7 +76,7 @@ def _windows_holders(path):
     if os.path.isdir(long(path)):
         files = []
         for base, _, names in os.walk(long(path)):
-            files += [os.path.join(base, n).replace("\\\\?\\", "", 1) for n in names]
+            files += [plain(os.path.join(base, n)) for n in names]
             if len(files) > 2000:
                 break
     if not files:
@@ -99,9 +91,14 @@ def _windows_holders(path):
             rm.RmRegisterResources.argtypes = [w.DWORD, w.UINT, ctypes.POINTER(w.LPCWSTR), w.UINT, ctypes.c_void_p, w.UINT, ctypes.c_void_p]
             if rm.RmRegisterResources(h, len(files), (w.LPCWSTR * len(files))(*files), 0, None, 0, None):
                 return []
-            need, have, why = w.UINT(), w.UINT(64), w.DWORD()
-            rows = (Proc * 64)()
-            if rm.RmGetList(h, ctypes.byref(need), ctypes.byref(have), rows, ctypes.byref(why)):
+            need, have, why, code = w.UINT(64), w.UINT(), w.DWORD(), 234
+            for _ in range(4):
+                have.value = need.value + 8
+                rows = (Proc * have.value)()
+                code = rm.RmGetList(h, ctypes.byref(need), ctypes.byref(have), rows, ctypes.byref(why))
+                if code != 234:     # there were more than what fitted
+                    break
+            if code:
                 return []
             return [{"pid": r.pid, "name": r.name or r.service, "system": r.kind == 1000, "service": r.service, "explorer": r.kind == 4} for r in rows[:have.value]]
         finally:
@@ -144,7 +141,7 @@ def reasons(path):
 @action("stuck_look", "user")
 def look(_ctx, args):
     rows = []
-    for p in _paths(args):
+    for p in dict.fromkeys(map(true, _paths(args))):
         s = os.lstat(long(p))
         why = reasons(p)
         rows.append({"path": p, "folder": stat.S_ISDIR(s.st_mode), "size": core.size_of(long(p), 20000), "why": why or [{"k": "sk.free", "a": {}}], "can": not any(w["k"] in ("sk.system", "sk.rodisk") for w in why), "who": holders(p)})
@@ -154,28 +151,10 @@ def look(_ctx, args):
 
 
 # --------------------------------------------------------------------------------------------------------------------- how it goes
-def _loosen(path, deep=False):
-    """Takes off the marks and permissions that hold it. To take a folder away only the folder counts; to empty it, also what is inside, and
-    never what a link inside points at."""
-    p = long(path)
-    if WIN:
-        many = deep and os.path.isdir(p)
-        if core.is_admin():
-            for yes in ("Y", "S", "O", "J") if many else ("",):      # the letter of «yes» changes with the language of Windows
-                if run(["takeown", "/f", p, "/a", *(["/r", "/skipsl", "/d", yes] if many else [])], 900)[0] == 0:
-                    break
-            run(["icacls", p, "/grant", "*S-1-5-32-544:F", "/l", "/c", "/q", *(["/t"] if many else [])], 900)
-        run(["attrib", "-r", "-s", "-h", p, "/l"], 60)
-    elif LINUX:
-        run(["chattr", *(["-R"] if deep else []), "-f", "-i", "-a", p], 300)
-    else:
-        run(["chflags", "-h", *(["-R"] if deep else []), "nouchg,noschg", p], 300)
-
-
 def bin_for(path):
     """A corner in the same disk, only for the administrator, where what is taken out waits 30 days. It can only be a rename: never a long copy."""
     parent = os.path.dirname(path)
-    if os.stat(parent).st_dev == os.stat(STATE).st_dev and not WIN:
+    if not WIN and os.stat(parent).st_dev == os.stat(STATE).st_dev:
         return STATE / "stuck"
     if WIN:
         return Path(os.path.splitdrive(path)[0] + "\\") / "Kernice.bin"
@@ -184,17 +163,85 @@ def bin_for(path):
     return Path(parent) / ".kernice-bin"
 
 
-def _bin(path):
-    folder = bin_for(path)
-    if not folder.exists():
-        folder.mkdir(mode=0o700, parents=True)
-        if WIN:
-            run(["icacls", str(folder), "/inheritance:r", "/grant", "*S-1-5-32-544:(OI)(CI)F", "/grant", "*S-1-5-18:(OI)(CI)F"], 30)
-            run(["attrib", "+h", str(folder)], 10)
+def _ours(folder, new):
+    """Is that corner of the administrator, or did somebody else leave it there to be used by us?"""
     s = os.lstat(folder)
-    if not stat.S_ISDIR(s.st_mode) or stat.S_ISLNK(s.st_mode) or getattr(s, "st_file_attributes", 0) & 0x400 or not WIN and s.st_uid != 0:
-        raise Refused("err.failed", why=str(folder))      # somebody left there a door to another place
-    return folder / secrets.token_hex(8)
+    if not stat.S_ISDIR(s.st_mode) or getattr(s, "st_file_attributes", 0) & 0x400:
+        return False
+    if WIN:
+        import win
+        return new or win.owner(folder) in ("S-1-5-32-544", "S-1-5-18", "S-1-1-0")      # the last one, in the disks where nothing is of anybody
+    return new or s.st_uid in (0, os.stat(os.path.dirname(folder)).st_uid)      # a USB drive gives everything the same owner
+
+
+def corner(path):
+    """A free name in that corner."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    first = bin_for(path)
+    for n in range(20):
+        folder, new = first.with_name(f"{first.name}-{n}") if n else first, False
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(folder, 0o700)
+            new = True
+        if not _ours(folder, new):
+            continue
+        if WIN:
+            if new:
+                run(["icacls", str(folder), "/setowner", "*S-1-5-32-544", "/q"], 30)
+            run(["icacls", str(folder), "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "/grant:r", "*S-1-5-18:(OI)(CI)F", "/q"], 30)
+            run(["attrib", "+h", str(folder)], 10)
+        elif new:
+            os.chmod(folder, 0o700)
+        return str(folder / secrets.token_hex(8))
+    raise Refused("err.nowrite")
+
+
+def _marks(path):
+    """What has to be put back if it returns: whose it was and the marks that held it."""
+    if WIN:
+        import win
+        return {"owner": win.owner(long(path))}
+    if MAC:
+        return {"flags": os.lstat(path).st_flags & (stat.UF_IMMUTABLE | stat.SF_IMMUTABLE)}
+    m = re.match(r"[-A-Za-z]{8,}(?= )", run(["lsattr", "-d", path], 10)[1]) if tool("lsattr") else None
+    return {"marks": "".join(x for x in "ia" if m and x in m[0])}
+
+
+def _tight(d):
+    """The marks and permissions it had, again."""
+    at = long(d["path"])
+    if WIN and os.path.exists(d["to"] + ".acl"):
+        run(["icacls", long(os.path.dirname(d["path"])), "/restore", d["to"] + ".acl", "/q"], 300)
+        if re.fullmatch(r"S-1-[\d-]+", d.get("owner", "")):
+            run(["icacls", at, "/setowner", "*" + d["owner"], "/l", "/q"], 60)
+        os.unlink(d["to"] + ".acl")
+    elif d.get("flags"):
+        with contextlib.suppress(OSError):
+            os.chflags(at, os.lstat(at).st_flags | d["flags"], follow_symlinks=False)
+    elif d.get("marks") and not os.path.islink(at):
+        run(["chattr", *("+" + m for m in d["marks"]), at], 30)
+
+
+def _waits(path):
+    """Is it already noted to go at the next start?"""
+    if WIN:
+        return any(_said(a) == path.lower() for a in _pending()[::2])
+    return any(r["at"] == path for r in load(WAIT, []))
+
+
+def waiting():
+    """What is to go at the next start and is still in its place: its rows in the journal."""
+    noted = {_said(a) for a in _pending()[::2]} if WIN else {r["at"] for r in load(WAIT, [])}
+    return [r for r in core.Journal(STATE / "undo.json").all() if r["kind"] == "stuck" and (r["data"]["path"].lower() if WIN else r["data"]["path"]) in noted] if noted else []
+
+
+def call_off():
+    """They stay where they are."""
+    rows = waiting()
+    if rows:
+        journal().undo("stuck", ids=[r["id"] for r in rows])
+    with contextlib.suppress(OSError):
+        WAIT.unlink()
 
 
 @action("stuck_go", "root")
@@ -202,72 +249,112 @@ def go(ctx, args):
     """Takes each one away: now if it can be, and if not at the next start."""
     out = {"gone": [], "boot": [], "failed": []}
     for path in _paths(args):
+        name = os.path.basename(path)
         if forbidden(path):
             raise Refused("err.system")
-        if os.path.realpath(os.path.dirname(path)) != os.path.normpath(os.path.dirname(path)) and not WIN:
-            out["failed"].append({"name": path, "why": "link"})      # the folder it is in is really another one
-            continue
-        ctx.say("sk.taking", name=os.path.basename(path))
-        to, p = _bin(path), long(path)
-        wrote = journal().add(os.path.basename(path), "stuck", {"at": path, "to": str(to), "t": int(time.time())}, "stuck")
-        with contextlib.suppress(OSError):
-            os.rename(p, to)
-            out["gone"].append(path)
-            continue
-        _loosen(path)
         try:
-            os.rename(p, to)
-            out["gone"].append(path)
+            if os.path.normcase(true(path)) != os.path.normcase(path):
+                raise Refused("err.changed")        # the folder it is in is really another one
+            if doors(path):
+                raise Refused("err.mounted", name=name)
+            ctx.say("sk.taking", name=name)
+            out["gone" if _go(path, name) else "boot"].append(path)
+        except Refused as e:
+            out["failed"].append({"name": path, "key": e.key, "a": e.args_})
         except OSError as e:
-            if _later(path, to):
-                out["boot"].append(path)
-            else:
-                if wrote:
-                    journal().drop(wrote)
-                out["failed"].append({"name": path, "why": e.strerror or str(e)})
+            out["failed"].append({"name": path, "why": e.strerror or str(e)})
     return out
+
+
+def _go(path, name):
+    """True if it is out, False if it goes at the next start."""
+    j = journal()
+    for r in j.rows():
+        if r["kind"] == "stuck" and r["data"]["path"] == path and not os.path.lexists(r["data"]["to"]):
+            if _waits(path):
+                return False
+            j.drop(r["id"])     # it was to go in a start that could not take it either
+    to = corner(path)
+    d = {"at": to, "path": path, "to": to, **_marks(path)}
+    wrote = j.add(name, "stuck", d, "stuck")
+    with contextlib.suppress(OSError):
+        move(path, to)
+        return True
+    if WIN:
+        run(["icacls", long(path), "/save", to + ".acl", "/l", "/q"], 300)
+    loosen(path)
+    try:
+        move(path, to)
+        return True
+    except OSError:
+        if _later(path, to):
+            return False
+        if not os.path.lexists(to):
+            _tight(d)
+            j.drop(wrote)
+        raise
 
 
 def _later(path, to):
     """At the next start, before any program opens it."""
     if WIN:
         import win
-        win.k32.MoveFileExW.argtypes = [win.w.LPCWSTR, win.w.LPCWSTR, win.w.DWORD]
-        return bool(win.k32.MoveFileExW(long(path), long(to), 4))      # MOVEFILE_DELAY_UNTIL_REBOOT
+        return win.next_start(long(path), long(to))
     if LINUX and ok(["systemctl", "--version"], 10):
         import offline
-        rows = load(WAIT, [])
-        save(WAIT, [*[r for r in rows if r["at"] != path], {"at": path, "to": str(to)}])
-        return offline.want("stuck")
+        save(WAIT, [*[r for r in load(WAIT, []) if r["at"] != path], {"at": path, "to": to}])
+        if offline.want("stuck"):
+            return True
+        _forget({"path": path})
     return False
 
 
 @undoes("stuck")
 def _back(d):
-    save(WAIT, [r for r in load(WAIT, []) if r["at"] != d["at"]]) if WAIT.exists() else None
-    if not os.path.lexists(d["to"]):
-        if os.path.lexists(long(d["at"])):
-            if WIN:
-                _forget(d)
-            return      # it had not gone yet
-        raise OSError("gone")
-    if os.path.lexists(long(d["at"])):
-        raise FileExistsError(d["at"])
-    os.makedirs(os.path.dirname(d["at"]), exist_ok=True)
-    os.rename(d["to"], long(d["at"]))
+    if os.path.lexists(d["to"]):
+        try:
+            move(d["to"], d["path"])
+        except FileExistsError:
+            raise Refused("err.there", name=os.path.basename(d["path"])) from None
+    elif not os.path.lexists(long(d["path"])):
+        raise Refused("err.lost")
+    _forget(d)
+    _tight(d)
+    _tidy(d["to"])
+
+
+def _pending():
+    """What Windows moves at the next start: pairs «from, to»."""
+    import win
+    return win.get(PENDING, "PendingFileRenameOperations") or []
+
+
+def _said(name):
+    """A name of that list, without what Windows writes before it: «\\??\\», and in the newest ones «*1\\??\\»."""
+    return re.sub(r"^(\*\d+)?!?\\\?\?\\", "", name).lower()
 
 
 def _forget(d):
-    """Out of the list of what Windows moves at the next start: pairs «from, to»."""
+    """Out of the list of what goes at the next start."""
+    if not WIN:
+        rows = load(WAIT, [])
+        left = [r for r in rows if r["at"] != d["path"]]
+        if left != rows:
+            save(WAIT, left) if left else WAIT.unlink()
+        return
     import win
-    at = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager"
-    rows = win.get(at, "PendingFileRenameOperations") or []
-    keep = []
+    rows, keep = _pending(), []
     for a, b in zip(rows[::2], rows[1::2]):
-        if a.lower() != ("\\??\\" + d["at"]).lower():
+        if _said(a) != d["path"].lower():
             keep += [a, b]
-    if keep != rows:
-        win.put(at, "PendingFileRenameOperations", keep, win.winreg.REG_MULTI_SZ) if keep else win.drop(at, "PendingFileRenameOperations")
+    if len(keep) < len(rows) // 2 * 2:
+        win.put(PENDING, "PendingFileRenameOperations", keep, win.winreg.REG_MULTI_SZ) if keep else win.drop(PENDING, "PendingFileRenameOperations")
+
+
+def _tidy(to):
+    """The corner goes with the last thing it kept."""
+    with contextlib.suppress(OSError):
+        os.rmdir(os.path.dirname(to))
 
 
 def at_boot():
@@ -275,8 +362,8 @@ def at_boot():
     done = []
     for r in load(WAIT, []):
         with contextlib.suppress(OSError):
-            _loosen(r["at"])
-            os.rename(r["at"], r["to"])
+            loosen(r["at"])
+            move(r["at"], r["to"])
             done.append(r["at"])
     with contextlib.suppress(OSError):
         WAIT.unlink()
@@ -285,15 +372,21 @@ def at_boot():
 
 def old(days=30):
     """What has been waiting for a month goes for good. Gives the bytes."""
-    freed = 0
-    for r in journal().all():
-        if r["kind"] == "stuck" and time.time() - r["t"] > days * 86400:
-            to = r["data"]["to"]
-            if os.path.lexists(to):
-                freed += core.size_of(to)
-                _loosen(to, True)
-                shutil.rmtree(to, ignore_errors=True) if os.path.isdir(to) and not os.path.islink(to) else os.unlink(to)
-            journal().drop(r["id"])
+    freed, j = 0, journal()
+    for r in j.ripe("stuck", days):
+        d = r["data"]
+        if not os.path.lexists(d["to"]):
+            if days > 0 and _waits(d["path"]):
+                continue
+            _forget(d)
+        try:
+            freed += scrap(d["to"])
+        except (OSError, Refused):
+            continue        # it stays written down, and is tried again another day
+        with contextlib.suppress(OSError):
+            os.unlink(d["to"] + ".acl")
+        _tidy(d["to"])
+        j.drop(r["id"])
     return freed
 
 

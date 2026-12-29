@@ -129,16 +129,24 @@ begin
   RegWriteExpandStringValue(HKLM, Env, 'Path', Now);
 end;
 
+{ «kernice uninstall --keep» leaves the improvements, and with them the notes that can undo them: they wait here in case Kernice comes back. }
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if (CurStep = ssInstall) and DirExists(ExpandConstant('{app}\kept')) and not DirExists(ExpandConstant('{app}\state')) then begin
+    RenameFile(ExpandConstant('{app}\kept'), ExpandConstant('{app}\state'));
+    DeleteFile(ExpandConstant('{app}\state\keep'));
+  end;
   if CurStep = ssPostInstall then
     Folders(True);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usUninstall then
+  if CurUninstallStep = usUninstall then begin
     Folders(False);
+    if FileExists(ExpandConstant('{app}\state\keep')) then
+      RenameFile(ExpandConstant('{app}\state'), ExpandConstant('{app}\kept'));
+  end;
   if CurUninstallStep = usPostUninstall then begin
     Sleep(2000);    { Windows writes these a moment after the shortcut goes }
     RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Search\JumplistData', 'Qhero.Kernice');

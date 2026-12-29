@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 import machine
-from core import LINUX, MAC, STATE, USER, WIN, Journal, Refused, action, checks, is_admin, journal, load, needs_root, read, run, save, set_sys, tool, undoes
+from core import LINUX, MAC, STATE, USER, WIN, Journal, Refused, action, checks, is_admin, journal, load, needs_root, read, run, save, set_sys, tool, undoes, wish
 
 MODES = ("even", "read", "save", "max")
 WARM = (1.0, 0.86, 0.68)     # how much of red, green and blue is left: a warm paper, not orange
@@ -34,19 +34,21 @@ def _setting(schema, name, value):
     if code:
         return False
     if old.strip() != value:
-        journal().add("mode", "cmd", {"at": f"{schema} {name}", "back": ["gsettings", "set", schema, name, old.strip()], "may_fail": True}, "mode")
+        journal().add("mode", "cmd", {"at": f"{schema} {name}", "back": wish(schema, name, old.strip()), "may_fail": True}, "mode")
         return run(["gsettings", "set", schema, name, value], 10)[0] == 0
     return True
 
 
 def _kde(write, *rows):
-    """(group, key, value)… of the window manager of KDE."""
-    reader = write.replace("write", "read")
+    """(group, key, value)… of the window manager of KDE. It only hears of a change if somebody tells it."""
+    reader, loud = write.replace("write", "read"), ["--notify"] if "--notify" in run([write, "--help"], 10)[1] else []
     for group, key, value in rows:
         old = run([reader, "--file", "kwinrc", "--group", group, "--key", key], 10)[1].strip()
-        back = [write, "--file", "kwinrc", "--group", group, "--key", key, *([old] if old else ["--delete"])]
-        journal().add("mode", "cmd", {"at": f"kwin {group} {key}", "back": back, "may_fail": True}, "mode")
-        run([write, "--file", "kwinrc", "--group", group, "--key", key, value], 10)
+        put = [write, *loud, "--file", "kwinrc", "--group", group, "--key", key]
+        tell = [] if loud else [["busctl", "--user", "emit", "/kwinrc", "org.kde.kconfig.notify", "ConfigChanged", "a{saay}", "1", group, "1", str(len(key)), *(str(b) for b in key.encode())]]
+        journal().add("mode", "many", {"at": f"kwin {group} {key}", "back": [[*put, *([old] if old else ["--delete"])], *tell], "may_fail": True}, "mode")
+        for c in ([*put, value], *tell):
+            run(c, 10)
     again = ["dbus-send", "--type=method_call", "--dest=org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"]
     return run(again, 10)[0] == 0
 
@@ -92,7 +94,7 @@ def _quiet_linux():
         old = run(row, 10)
         if old[0] == 0 and old[1].strip() == "true":
             return True
-        journal().add("mode", "cmd", {"at": "xfce quiet", "back": [*row, "-n", "-t", "bool", "-s", "false"], "may_fail": True}, "mode")
+        journal().add("mode", "cmd", {"at": "xfce quiet", "back": [*row, "-r"] if old[0] else [*row, "-n", "-t", "bool", "-s", "false"], "may_fail": True}, "mode")
         return run([*row, "-n", "-t", "bool", "-s", "true"], 10)[0] == 0
     return False
 
@@ -231,7 +233,7 @@ def _windows_saver():
     if not plan or not got or int(got[-1], 16) > 100:
         return False
     head = ["powercfg", "/setdcvalueindex", plan[0], *SAVER]
-    journal().add("mode", "many", {"at": "saver", "back": [[*head, str(int(got[-1], 16))], ["powercfg", "/setactive", plan[0]]]}, "mode")
+    journal().add("mode", "many", {"at": "saver", "back": [[*head, str(int(got[-1], 16))], ["powercfg", "/setactive", plan[0]]], "may_fail": True}, "mode")
     return run([*head, "100"], 15)[0] == 0 and run(["powercfg", "/setactive", "SCHEME_CURRENT"], 15)[0] == 0
 
 
@@ -253,14 +255,8 @@ def _save(did):
 
 def _mac_full():
     """The Macs that have a high power mode say so in their list; in the others, low power is turned off."""
-    text = run(["pmset", "-g", "custom"], 10)[1]
-    for name, want in (("powermode", "2"), ("lowpowermode", "0")):
-        old = re.search(rf"^\s*{name}\s+(\d)", text, re.M)
-        if old:
-            if old[1] != want:
-                journal().add("mode", "cmd", {"at": name, "back": ["pmset", "-a", name, old[1]]}, "mode")
-                run(["pmset", "-a", name, want], 10)
-            return
+    from tweaks import pmset
+    pmset("mode", "mode", [("powermode", "2"), ("lowpowermode", "0")])
 
 
 def _max(did):
@@ -303,6 +299,7 @@ def _mode_user(_ctx, args):
     if to == "read":
         _read(did)
         if did == ["md.nolight", "md.noquiet"]:
+            journal().undo("mode")      # half of it could be there
             _note("even", [])
             raise Refused("err.nolight")
     if to == "read" or not _in_root(args):

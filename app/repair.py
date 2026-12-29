@@ -19,6 +19,7 @@ from pathlib import Path
 import codes
 import machine
 from core import HOME, LINUX, MAC, STATE, WIN, WINDIR, Refused, action, is_admin, journal, ok, ps, psj, read, run, tool, who
+import reach
 
 DAY = 86400
 WEIGHT = {"screen": 3, "panic": 3, "cut": 3, "cpu": 3, "disk": 3, "ram": 3, "fs": 3, "nomem": 2, "gpu": 2, "app": 1, "hang": 1, "service": 1, "update": 1, "heat": 2, "corrected": 1, "button": 2, "asleep": 2, "burnt": 3}
@@ -131,6 +132,7 @@ def _linux_events():
             for c in json.loads(crashed.result()[1] or "[]"):
                 if c.get("sig") in (4, 6, 7, 8, 11) and c.get("uid") in (os.getuid(), 0):
                     out.append(event("app", "app", c["time"] / 1e6, os.path.basename(c.get("exe") or ""), "", detail=f"{c.get('exe') or ''} · signal {c['sig']}"))
+        out += _cuts() if boots.result()[0] == 127 else []
         lines = [x for x in boots.result()[1].splitlines() if x.startswith(("reboot", "shutdown"))]
         for x in lines[1:]:
             if x.startswith("reboot") and x.rstrip().endswith("crash"):
@@ -204,40 +206,95 @@ def _bad(done, text=""):
         raise OSError(text[-200:] or "?")
 
 
+def _up(service):
+    """It is said that it is repaired when it is running, not when it was told to run."""
+    import win
+    end = time.monotonic() + 10
+    while not win.running(service):
+        _bad(time.monotonic() < end, service)
+        time.sleep(.3)
+
+
+def _hour(ctx):
+    """The system could not put the hour right by itself: Kernice asks and puts it."""
+    import clock
+    if clock.fix(ctx, {})["how"] != "net":
+        raise Refused("err.nonet")
+
+
+def _checker(since):
+    """What the checker of Windows wrote down from that moment on: ({pieces put back}, {pieces it could not}), or None if it cannot be read."""
+    f = WINDIR / "Logs/CBS/CBS.log"
+    try:
+        with open(f, "rb") as h:
+            h.seek(max(0, f.stat().st_size - (32 << 20)))
+            rows = [x for x in h.read(32 << 20).decode("utf-8", "replace").splitlines() if "[SR]" in x and x[:19] >= since]
+    except OSError:
+        return None
+    if not rows:
+        return None
+    names = [(x, (re.findall(r'"([^"]+)"', x.split(" of ")[0]) or ["?"])[-1]) for x in rows]
+    fixed = {n for x, n in names if re.search(r"\[SR\] Repair(?:ing corrupted|ed) file", x)}
+    return fixed, {n for x, n in names if "[SR] Cannot repair" in x} - fixed
+
+
 @repair("files", "windows", minutes=20)
 def _(ctx):
-    code, text = run(["dism", "/Online", "/Cleanup-Image", "/RestoreHealth"], 3600, line=ctx.line)
-    if code:
+    since = time.strftime("%Y-%m-%d %H:%M:%S")
+    bad, text = run(["dism", "/Online", "/Cleanup-Image", "/RestoreHealth"], 3600, line=ctx.line)
+    if bad:
         ctx.raw(text[-200:])     # sfc can still repair with what is in the disk
     code, _ = run(["sfc", "/scannow"], 3600, line=ctx.line)
     _bad(code in (0, 1), f"sfc {code}")
+    fixed, left = _checker(since) or (None, set())
+    _bad(not left, ", ".join(sorted(left)[:6]))
+    _bad(not (bad and code), text.strip())      # neither of the two says that it is well
+    return {"pieces": len(fixed) if fixed is not None else -1 if code else 0}
 
 
 @repair("disk", "windows", minutes=5)
 def _(ctx):
-    if any(d.get("Health") == 2 for d in psj(DISKS, 60)):
+    if any(d.get("Health") in (1, 2) for d in psj(DISKS, 60)):      # 1 is already «it says it is about to fail»
         raise Refused("err.dying")       # a disk that is dying is copied, not worked
+    import disks
     letter = os.environ.get("SystemDrive", "C:")[0]
-    said = ps("(Repair-Volume -DriveLetter $env:K_L -Scan -ErrorAction Stop).ToString()", 3600, K_L=letter)[1].strip()
+    said = disks.glance(letter)
     ctx.raw(said)
-    if said and said not in ("NoErrorsFound", "ScanErrorsFixed", "HealthyVolume"):
-        ps("Repair-Volume -DriveLetter $env:K_L -SpotFix", 600, K_L=letter)
-        return {"restart": True}
+    if said not in disks.FINE:       # the disk of the system is repaired before it starts, when nothing is using it
+        return {"restart": bool(disks.repair(ctx, {"part": letter}).get("boot"))}
     return {}
+
+
+def _anew(folder, services, secs=60):
+    """Out of the way, so that Windows makes another one; the old one waits until the next time. Its services come back by themselves as soon as
+    anybody asks them for something: it goes the moment they stop. True if it has to be at the next start."""
+    import win
+    names = [folder.with_name(folder.name + ".kernice" + n) for n in ("", "2", "3")]
+    for old in names:
+        shutil.rmtree(old, ignore_errors=True)
+    old = next((x for x in names if not x.exists()), None)
+    _bad(old, f"{names[0]} is in use")
+    end = time.monotonic() + secs
+    while folder.is_dir():
+        for s in filter(win.running, services):
+            run(["sc", "stop", s], 60)
+        try:
+            folder.rename(old)
+            return False
+        except OSError:
+            if time.monotonic() > end:
+                if not win.next_start(folder, old):
+                    raise
+                return True
+            time.sleep(.3)
+    return False
 
 
 @repair("update", "windows", every=False, minutes=2)
 def _(_ctx):
     services = ["wuauserv", "bits", "cryptsvc"]
-    for s in services:
-        run(["sc", "stop", s], 60)
-    time.sleep(5)
     try:
-        for p in (WINDIR / "SoftwareDistribution", WINDIR / "System32/catroot2"):
-            old = p.with_name(p.name + ".kernice")
-            shutil.rmtree(old, ignore_errors=True)
-            if p.is_dir() and not old.exists():
-                p.rename(old)            # Windows makes a new one; the old one waits until the next time
+        return {"restart": any([_anew(WINDIR / "SoftwareDistribution", services[:2]), _anew(WINDIR / "System32/catroot2", services)])}
     finally:
         for s in reversed(services):
             run(["sc", "start", s], 60)
@@ -253,18 +310,21 @@ def _(_ctx):
                 f.unlink()
     finally:
         run(["sc", "start", "Spooler"], 60)
+    _up("Spooler")
 
 
 @repair("sound", "windows")
 def _(_ctx):
     ps("Restart-Service AudioEndpointBuilder -Force; Start-Service Audiosrv", 60)
+    _up("Audiosrv")
 
 
 @repair("clock", "windows")
-def _(_ctx):
+def _(ctx):
     run(["sc", "start", "w32time"], 30)
     time.sleep(2)
-    run(["w32tm", "/resync", "/force"], 60)
+    if run(["w32tm", "/resync", "/force"], 60)[0]:
+        _hour(ctx)
 
 
 @repair("wmi", "windows")
@@ -282,7 +342,7 @@ def _(_ctx):
 @repair("net", "windows", every=False)
 def _(_ctx):
     keep = STATE / "winsock.reg"
-    if not keep.exists():
+    if not keep.exists() or not any(r["data"].get("at") == "winsock" for r in journal().all()):        # one from another time is not how it is today
         _bad(ok(["reg", "export", r"HKLM\SYSTEM\CurrentControlSet\Services\WinSock2", str(keep), "/y"], 60))
     journal().add("rp.net", "cmd", {"at": "winsock", "back": ["reg", "import", str(keep)]}, "repair")
     _bad(ok(["netsh", "winsock", "reset"], 60))
@@ -301,14 +361,18 @@ def _(_ctx):
     run(["ie4uinit", "-show"], 60)
 
 
-@repair("tools", "windows", "user")
+@repair("tools", "windows")
 def _(_ctx):
-    """What some viruses leave closed: the task manager, the registry editor and the console."""
+    """What some viruses leave closed: the task manager, the registry editor and the console. Only an administrator can write there, and the one who
+    gives the permission may be somebody else: it is done in the settings of whoever has the desktop open."""
     import win
-    base = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies"
     if win.get(r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters", "Domain"):
         return        # in a company this is decided by the company
-    for path, name in ((base + r"\System", "DisableTaskMgr"), (base + r"\System", "DisableRegistryTools"), (r"HKCU\Software\Policies\Microsoft\Windows\System", "DisableCMD"),
+    sid = win.desktop()
+    if not sid:
+        raise Refused("err.failed", why="explorer.exe")
+    base = rf"HKU\{sid}\Software\Microsoft\Windows\CurrentVersion\Policies"
+    for path, name in ((base + r"\System", "DisableTaskMgr"), (base + r"\System", "DisableRegistryTools"), (rf"HKU\{sid}\Software\Policies\Microsoft\Windows\System", "DisableCMD"),
                        (base + r"\Explorer", "NoControlPanel"), (base + r"\Explorer", "NoFolderOptions")):
         if win.get(path, name):
             win.set_reg("rp.tools", path, name, 0, group="repair")
@@ -322,10 +386,13 @@ def _apt():
 def _(ctx):
     quiet = {"DEBIAN_FRONTEND": "noninteractive"}
     if _apt():
-        code, text = run(["dpkg", "--force-confold", "--configure", "-a"], 1800, env=quiet, line=ctx.line)
+        run(["dpkg", "--force-confold", "--configure", "-a"], 1800, env=quiet, line=ctx.line)
         code, text = run(["apt-get", "-y", "-f", "--no-remove", "-o", "Dpkg::Options::=--force-confold", "install"], 1800, env=quiet, line=ctx.line)
         _bad(code == 0, text)
-    elif tool("pacman") and not ok(["pgrep", "-x", "pacman|pamac.*|packagekitd"]):
+        _bad(not (left := run(["dpkg", "--audit"], 30)[1].strip()), left)
+    elif tool("pacman"):
+        if ok(["pgrep", "-x", "pacman|pamac.*|packagekitd"]):
+            raise Refused("err.busy")
         with contextlib.suppress(FileNotFoundError):
             os.unlink("/var/lib/pacman/db.lck")
 
@@ -362,7 +429,10 @@ def _foreign():
 def _(_ctx):
     uid, gid, _ = who()
     for f in _foreign():
-        os.chown(f, uid, gid, follow_symlinks=False)
+        with contextlib.suppress(OSError):      # a door on the way: whoever put it there does not get given what is behind
+            reach.give(f, uid, gid)
+    left = _foreign()
+    _bad(not left, " ".join(f.name for f in left))
 
 
 @repair("printer", "linux", need=lambda: bool(tool("lpstat") and re.search(r"disabled since", run(["lpstat", "-p"], 10)[1])))
@@ -371,13 +441,16 @@ def _(_ctx):
         names = re.findall(r"^printer (\S+) disabled", run(["lpstat", "-p"], 10)[1], re.M)
         for n in names:
             run(["cancel", "-a", n], 20)
-            run(["cupsenable", n], 20)
+            code, text = run(["cupsenable", n], 20)
+            _bad(code == 0, text)
 
 
-@repair("clock", "linux", need=lambda: "NTP=no" in run(["timedatectl", "show"], 10)[1])
-def _(_ctx):
+@repair("clock", "linux", need=lambda: {"NTP=no", "CanNTP=yes"} <= set(run(["timedatectl", "show"], 10)[1].splitlines()))
+def _(ctx):
     if tool("timedatectl") and "CanNTP=yes" in run(["timedatectl", "show"], 10)[1]:
         _bad(ok(["timedatectl", "set-ntp", "true"], 20))
+    else:
+        _hour(ctx)
 
 
 @repair("dns", "linux")
@@ -431,8 +504,10 @@ def _(_ctx):
 
 
 @repair("clock", "mac")
-def _(_ctx):
+def _(ctx):
     run(["systemsetup", "-setusingnetworktime", "on"], 30)
+    if "on" not in run(["systemsetup", "-getusingnetworktime"], 30)[1].lower().rpartition(":")[2]:
+        _hour(ctx)
 
 
 @repair("search", "mac", every=False)
@@ -449,7 +524,7 @@ def _(_ctx):
 def disks():
     """The disks that say themselves they are failing."""
     if WIN:
-        return [{"name": d["Name"], "bad": d.get("Health") == 2, "warn": d.get("Health") == 1 or (d.get("Wear") or 0) >= 90} for d in psj(DISKS, 60)]
+        return [{"name": d["Name"], "bad": d.get("Health") in (1, 2), "warn": (d.get("Wear") or 0) >= 90} for d in psj(DISKS, 60)]
     out = []
     if LINUX and tool("udisksctl"):
         text = run(["busctl", "--json=short", "call", "org.freedesktop.UDisks2", "/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"], 15)[1]
@@ -460,8 +535,29 @@ def disks():
                     sectors = int(ata["SmartNumBadSectors"]["data"])
                     out.append({"name": drive["Model"]["data"], "bad": bool(ata["SmartFailing"]["data"]) or sectors >= 500, "warn": sectors > 0, "sectors": max(0, sectors)})
     if MAC:
-        for m in re.finditer(r"Model: (.+?)\n(?:.*\n)*?.*S\.M\.A\.R\.T\. status: (\w+)", run(["system_profiler", "SPSerialATADataType", "SPNVMeDataType"], 40)[1]):
-            out.append({"name": m[1], "bad": m[2] == "Failing", "warn": False})
+        with contextlib.suppress(ValueError):
+            todo = [json.loads(run(["system_profiler", "SPSerialATADataType", "SPNVMeDataType", "-json"], 40)[1])]
+            while todo:     # the disks hang from their connector, and that one can hang from another
+                x = todo.pop()
+                if isinstance(x, dict) and "smart_status" in x:
+                    out.append({"name": str(x.get("device_model") or x.get("_name") or "").strip(), "bad": "fail" in str(x["smart_status"]).lower(), "warn": False})
+                todo += x.values() if isinstance(x, dict) else x if isinstance(x, list) else ()
+    return out
+
+
+def _cuts():
+    """Newer systems come without the list of starts («last»), but the log says how each one ended: closing it, or with nothing."""
+    text = run(["journalctl", "--list-boots", "-o", "json", "--no-pager"], 30)[1]
+    ends = run(["journalctl", "MESSAGE_ID=d93fb3c9c24d451a97cea615ce59c00b", "-o", "json", "--output-fields=_BOOT_ID", "--since", "-30 days", "--no-pager"], 30)[1]
+    out, last = [], {}
+    with contextlib.suppress(ValueError, KeyError, TypeError):
+        for line in ends.splitlines():      # it also closes for a moment while starting: only the last one of each start counts
+            r = json.loads(line)
+            last[r["_BOOT_ID"]] = max(last.get(r["_BOOT_ID"], 0), int(r["__REALTIME_TIMESTAMP"]))
+        boots = [b for b in json.loads(text) if b["index"] < 0 and time.time() - b["last_entry"] / 1e6 < 30 * DAY]
+        bad = [b for b in boots if last.get(b["boot_id"], 0) < b["last_entry"] - 5e6]
+        if len(bad) < len(boots):       # if none closed well, what happens is that this person is not allowed to read it
+            out = [event("cut", "cut", b["last_entry"] / 1e6) for b in bad]
     return out
 
 
@@ -505,6 +601,7 @@ def _repair(side, ctx, args):
         try:
             got = REPAIRS[name]["do"](ctx) or {}
             out["restart"] += bool(got.get("restart"))
+            out.update({k: v for k, v in got.items() if k == "pieces"})
             out["done"].append(name)
         except Refused as e:
             out["failed"].append({"id": name, "key": e.key, "a": e.args_})

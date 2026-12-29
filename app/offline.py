@@ -35,6 +35,7 @@ SuccessAction=reboot
 [Service]
 Type=oneshot
 ExecStart={python} -I -B "{app}/kernice.py" offline
+ExecStopPost=-/bin/sh -c 'for f in /system-update /etc/system-update; do [ "$$(readlink $$f)" = "{state}" ] && rm -f $$f; done'
 StandardInput=tty-force
 StandardOutput=tty
 StandardError=journal
@@ -77,16 +78,23 @@ def _loose():
 def waits():
     """What is waiting for the next start: ours and what Windows has to do because Kernice asked for it."""
     out = load(QUEUE, [])
-    if (STATE / "stuck.json").exists() and not any(r["name"] == "stuck" for r in out):
-        out = [*out, {"name": "stuck"}]
+    if WIN and out:
+        import disks
+        here = disks.boot_id()
+        out = [{"name": r["name"]} for r in out if r.get("boot") == here]      # Windows takes its own orders away when it starts: ours is only the note
+    if (WIN or (STATE / "stuck.json").exists()) and not any(r["name"] == "stuck" for r in out):
+        import stuck
+        if stuck.waiting():
+            out = [*out, {"name": "stuck"}]
     if (STATE / "disk-boot.json").exists():
-        out = [*out, *({"name": "check", "part": p} for p in load(STATE / "disk-boot.json", []))]
+        import disks
+        out = [*out, *({"name": "check", "part": p} for p in disks.pending())]
     return out
 
 
 def want(name, **a):
     """Puts a job in the list. False if this PC has no door, or if the system has its own update waiting."""
-    if not LINUX or not can():
+    if not LINUX or core.ROOT_DIR != core.INSTALLED or not can():       # what starts before the system can only be in a folder that nobody else can write
         return False
     if any(os.path.lexists(d) and not _ours(d) for d in DOORS):
         return False
@@ -95,7 +103,7 @@ def want(name, **a):
     save(STATE / "offline-lang.json", _language())
     if not any(r["kind"] == "offline" for r in journal().all()):
         journal().add("of.waits", "offline", {"at": "start"}, "offline")
-    UNIT.write_text(TEXT.format(python=sys.executable, app=APP), "utf-8")
+    UNIT.write_text(TEXT.format(python=sys.executable, app=APP, state=STATE), "utf-8")
     LINK.parent.mkdir(parents=True, exist_ok=True)
     if not LINK.is_symlink():
         LINK.symlink_to(UNIT)
@@ -120,12 +128,14 @@ def _language():
         got = load(core.who()[2] / ".local/share/kernice/settings.json", {}).get("lang") if LINUX else None
     except (KeyError, OSError):
         got = None
-    code = got or re.split(r"[_.@-]", os.environ.get("LANG") or core.read("/etc/default/locale").partition("LANG=")[2].strip('"\n ') or core.read("/etc/locale.conf").partition("LANG=")[2].strip('"\n '))[0]
-    return code if code in core.LANGS else "en"
+    said = [got or "", os.environ.get("LANG", ""), *(core.read(f).partition("LANG=")[2].strip('"\n ') for f in ("/etc/default/locale", "/etc/locale.conf"))]
+    return next((c for c in (re.split(r"[_.@-]", s)[0] for s in said) if c in core.LANGS), "en")        # «C» is the language of nobody: the next one is asked
 
 
 def forget(queue=True):
     """Takes the order away: the next start is a normal one."""
+    if WIN and waits_for_windows():
+        run(["bcdedit", "/deletevalue", "{bootmgr}", "bootsequence"], 30)
     for d in DOORS:
         with contextlib.suppress(OSError):
             if _ours(d):
@@ -141,6 +151,16 @@ def forget(queue=True):
             journal().drop(r["id"])
 
 
+def waits_for_windows():
+    return any(w["name"] in ("memory", "menu") for w in waits())
+
+
+def past():
+    """The start already happened: the note goes away, and with it the row in what can be undone."""
+    if WIN and load(QUEUE, []) and not waits_for_windows():
+        forget()
+
+
 @undoes("offline")
 def _undo(_d):
     forget()
@@ -150,18 +170,22 @@ def _undo(_d):
 def _want(_ctx, args):
     """{names, part}: leaves it ready. Nothing happens until the PC is restarted."""
     good = {o["name"]: o for o in offers()}
-    names = [n for n in args.get("names", []) if n in good]
+    names = [n for n in args.get("names", []) if n in good and n != "virus"]      # that one restarts by itself: offline_virus
     if not names:
         raise Refused("err.unknown")
     if WIN:
-        for n in names:
+        import disks
+        for n in names[:1]:      # Windows keeps only one order for the next start
             if n == "memory":      # the memory test of Windows, for one start
                 _bcd("{memdiag}")
             elif n == "menu":      # its repair menu, for one start
                 code, text = run([str(core.SYS32 / "reagentc.exe"), "/boottore"], 60)
                 if code:
                     raise Refused("err.failed", why=text[-160:])
-        return {"waits": names}
+        save(QUEUE, [{"name": names[0], "boot": disks.boot_id()}])
+        if not any(r["kind"] == "offline" for r in journal().all()):
+            journal().add("of.waits", "offline", {"at": "start"}, "offline")
+        return {"waits": names[:1]}
     parts = {o.get("part") for o in offers() if o["name"] == "disk"}
     for n in names:
         a = {"part": args.get("part")} if n == "disk" and args.get("part") in parts else {}
@@ -180,9 +204,8 @@ def _bcd(entry):
 
 @action("offline_cancel", "root")
 def cancel(_ctx, _args):
-    if WIN:
-        run(["bcdedit", "/deletevalue", "{bootmgr}", "bootsequence"], 30)
-        return {}
+    import stuck
+    stuck.call_off()
     forget()
     return {}
 
@@ -296,18 +319,41 @@ def _do(ctx, r):
 # ------------------------------------------------------------------------------------------------------------------------- the report
 def report():
     """What was done in the last start, until it is seen."""
-    out = load(REPORT, None)
-    if out and out["t"] <= load(core.USER / "seen-offline.json", 0):
+    out = load(REPORT, {})
+    if out.get("t", 0) <= load(core.USER / "seen-offline.json", 0.0):
         out = None
     if WIN and not out:
         rows = core.psj("Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-MemoryDiagnostics-Results';StartTime=(Get-Date).AddDays(-2)} -MaxEvents 1 | ForEach-Object { [pscustomobject]@{I=$_.Id;T=[DateTimeOffset]::new($_.TimeCreated).ToUnixTimeSeconds()} }", 30)
-        if rows and rows[0]["T"] > load(core.USER / "seen-memory.json", 0):
-            return {"t": rows[0]["T"], "took": 0, "jobs": [{"name": "memory", "ok": True, "bad": 0 if rows[0]["I"] in (1101, 1201) else 1}]}
+        if rows and rows[0]["T"] > load(core.USER / "seen-memory.json", 0.0):
+            out = {"t": rows[0]["T"], "took": 0, "jobs": [{"name": "memory", "ok": True, "bad": 0 if rows[0]["I"] in (1101, 1201) else 1}]}
+    if (STATE / "disk-boot-at.json").exists() or (STATE / "disk-said.json").exists():
+        import disks
+        disk = disks.after_start()
+        if disk and disk["t"] > load(core.USER / "seen-disk.json", 0.0):
+            out = {"took": 0, **(out or {}), "t": max(disk["t"], (out or {}).get("t", 0)), "jobs": [*(out or {}).get("jobs", []), *({"name": "check", "part": p, "ok": x == "well", "how": x} for p, x in disk["how"].items())]}
     return out
+
+
+@action("offline_seen", "root")
+@action("offline_how", "root")
+def _settle(ctx, _args):
+    """Looks at how the disks that were checked in the last start are now."""
+    import disks
+    disks.settle(ctx)
+    return {}
 
 
 @action("offline_seen", "user")
 def _seen(_ctx, _args):
+    save(core.USER / "seen-disk.json", time.time())
     save(core.USER / "seen-memory.json", time.time())
-    save(core.USER / "seen-offline.json", (load(REPORT, None) or {}).get("t", 0))
+    save(core.USER / "seen-offline.json", float(load(REPORT, {}).get("t", 0)))
     return {}
+
+
+def _unsettled(_args):
+    import disks
+    return (STATE / "disk-boot-at.json").exists() and not disks.settled()
+
+
+needs_root("offline_seen", _unsettled)

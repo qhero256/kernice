@@ -48,8 +48,18 @@ def _unit(name, user=False):
     return dict(x.split("=", 1) for x in s.splitlines() if "=" in x)
 
 
+def _pa(*a, env=None):
+    """The sound belongs to the session of the person: whoever looks as the administrator asks in their name, or would see it as stopped."""
+    head = []
+    if hasattr(os, "geteuid") and not os.geteuid() and core.who()[0]:
+        import pwd
+        uid = core.who()[0]
+        head = ["runuser", "-u", pwd.getpwuid(uid).pw_name, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}"]
+    return run([*head, "pactl", *a], 10, env=env)
+
+
 def _pactl(what):
-    t = run(["pactl", "-f", "json", "list", what], 10)[1]
+    t = _pa("-f", "json", "list", what)[1]
     with contextlib.suppress(ValueError):      # it mixes warnings about names it cannot write with the list
         return json.loads(t[t.index("["):] if not t.startswith("[") else t)
     return []
@@ -58,8 +68,7 @@ def _pactl(what):
 def _linux_sound(what="sinks"):
     if not tool("pactl"):
         return [fault("nosound")] if not Path("/proc/asound/card0").exists() else []
-    info = run(["pactl", "info"], 10)
-    if info[0]:
+    if _pa("info")[0]:
         return [fault("stopped", "sound_server")]
     rows = [s for s in _pactl(what) if ".monitor" not in s.get("name", "")]
     real = [s for s in rows if "auto_null" not in s["name"]]
@@ -68,7 +77,7 @@ def _linux_sound(what="sinks"):
         if off:
             return [fault("cardoff", "sound_profile", card=off[0]["name"])]
         return [fault("nomic" if what == "sources" else "nocard", "" if what == "sources" else "sound_card")]
-    main = re.search(rf"^Default {'Sink' if what == 'sinks' else 'Source'}: (.+)$", core.run(["pactl", "info"], 10, env={"LC_ALL": "C"})[1], re.M)
+    main = re.search(rf"^Default {'Sink' if what == 'sinks' else 'Source'}: (.+)$", _pa("info")[1], re.M)
     now = next((s for s in real if main and s["name"] == main[1]), None)
 
     def plugged(s):
@@ -170,21 +179,22 @@ def _linux(kind):
         if not list(Path("/sys/class/net").glob("*/wireless")) and not list(Path("/sys/class/net").glob("*/phy80211")):
             return _rfkill("wlan") or _firmware(r"iwlwifi|ath|rtw|rtl|brcm|mt7") or [fault("none")]
         out = _rfkill("wlan")
-        if tool("nmcli") and run(["nmcli", "radio", "wifi"], 10, env={"LC_ALL": "C"})[1].strip() == "disabled" and not out:
+        if tool("nmcli") and run(["nmcli", "radio", "wifi"], 10)[1].strip() == "disabled" and not out:
             out.append(fault("off", "wifi_on"))
         return out
     if kind == "printer":
         if not tool("lpstat"):
             return [fault("none")]
         out = []
-        if _unit("cups.service").get("ActiveState") != "active" and _unit("cups.socket").get("ActiveState") != "active":
+        u = _unit("cups.service")
+        if u and u.get("ActiveState") != "active" and _unit("cups.socket").get("ActiveState") != "active":      # without systemd there is nobody to ask
             return [fault("stopped", "unit", name="cups.service")]
-        t = run(["lpstat", "-p"], 15, env={"LC_ALL": "C"})[1]
-        if not t.strip():
+        t = run(["lpstat", "-p"], 15)[1]
+        if not t.strip() or "No destinations" in t:
             return [fault("noprinter")]
         out += [fault("paused", "print_on", name=m) for m in re.findall(r"^printer (\S+) disabled", t, re.M)]
-        jobs = run(["lpstat", "-o"], 15, env={"LC_ALL": "C"})[1].splitlines()
-        return out + ([fault("queue", "print_clear", n=len(jobs))] if len(jobs) > 3 or jobs and out else [])
+        jobs = _stuck()
+        return ([fault("queue", "print_clear", n=len(jobs))] if jobs else []) + out      # first: with the printer on again, the old papers would come out
     if kind == "camera":
         if not list(Path("/dev").glob("video*")):
             return [fault("nocam", "module", name="uvcvideo")] if "Video" in run(["lsusb", "-v"], 15)[1] else [fault("none")]
@@ -206,7 +216,8 @@ def _linux(kind):
         if not os.environ.get("DISPLAY") or os.environ.get("XDG_SESSION_TYPE") == "wayland" or not tool("xrandr"):
             return []
         t = run(["xrandr", "--query"], 10)[1]
-        return [fault("dark", "screen_on", name=m) for m in re.findall(r"^(\S+) connected (?!primary|\d+x)", t, re.M)]
+        shut = any("closed" in read(f) for f in Path("/proc/acpi/button/lid").glob("*/state"))      # with the lid down, its own screen has to be off
+        return [fault("dark", "screen_on", name=m) for m in re.findall(r"^(\S+) connected (?!primary|\d+x)", t, re.M) if not (shut and m.startswith(("eDP", "LVDS", "DSI")))]
     if kind == "keys":
         schema = "org.gnome.desktop.a11y.keyboard" if "gnome" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower() else "org.cinnamon.desktop.a11y.keyboard"
         return [fault("slowkeys", "keys_normal", schema=schema, name=n) for n in ("slowkeys-enable", "bouncekeys-enable") if run(["gsettings", "get", schema, n], 5)[1].strip() == "true"] if tool("gsettings") else []
@@ -225,14 +236,66 @@ def _(_a):
 
 @cure("print_on", "root")
 def _(a):
-    if re.fullmatch(r"[\w.+-]{1,100}", a["name"]):
+    if WIN:
+        if a["name"].isprintable() and len(a["name"]) <= 220:
+            ps("$p=Get-CimInstance Win32_Printer | Where-Object { $_.Name -eq $env:K_N } | Select-Object -First 1; if($p){ if($p.WorkOffline){ Set-CimInstance -InputObject $p -Property @{WorkOffline=$false} }; "
+               "Invoke-CimMethod -InputObject $p -MethodName Resume | Out-Null }", 60, K_N=a["name"])
+    elif re.fullmatch(r"[\w.+-]{1,100}", a["name"]):
         run(["cupsaccept", a["name"]], 15)
         run(["cupsenable", a["name"]], 15)
 
 
+# In Windows: with an error, without connection, without paper, blocked or waiting for somebody; being taken out and still there; or half an hour there.
+STUCK = "@(Get-CimInstance Win32_PrintJob | Where-Object { $m = ((Get-Date) - $_.TimeSubmitted).TotalMinutes; ($_.StatusMask -band 1634) -or (($_.StatusMask -band 4) -and $m -gt 2) -or $m -gt 30 })"
+# It asks for them to be taken out and waits for it: Windows says yes at once, and they may stay there «Deleting» for good.
+TAKE = f"$s = @({STUCK} | ForEach-Object {{ $_.JobId }}); {STUCK} | Remove-CimInstance -ErrorAction SilentlyContinue; foreach ($i in 1..8) {{ Start-Sleep 1; $l = @(Get-CimInstance Win32_PrintJob | Where-Object {{ $s -contains $_.JobId }} | ForEach-Object {{ $_.JobId }}); if (!$l) {{ break }} }}; 'left:' + ($l -join ',')"
+STILL = "Start-Sleep 3; 'left:' + (@(Get-CimInstance Win32_PrintJob | Where-Object { ($env:K_J -split ',') -contains $_.JobId } | ForEach-Object { $_.JobId }) -join ',')"
+
+
+def _stuck():
+    """The papers that have been waiting for half an hour (Linux and Mac): «HP-12 ana 1024 Tue Dec 29 10:00:00 2026»."""
+    out = []
+    for row in run(["lpstat", "-o"], 15)[1].splitlines():
+        b = row.split(None, 3)
+        for shape in ("%a %b %d %H:%M:%S %Y", "%a %d %b %Y %H:%M:%S", "%a %d %b %Y %I:%M:%S %p"):
+            with contextlib.suppress(ValueError, IndexError):
+                if time.time() - time.mktime(time.strptime(b[3].strip(), shape)) > 1800:
+                    out.append(b[0])
+    return out
+
+
+def _paper(f):
+    """Which paper a file of the queue of Windows belongs to. It is written in its .shd: the name of the file (FP00000) does not say it, except in some old ones (00002)."""
+    with contextlib.suppress(OSError):
+        head = f.with_suffix(".SHD").read_bytes()[:16]
+        if len(head) == 16 and head[:4] == b"\x23\x51\0\0":
+            return int.from_bytes(head[12:], "little")
+    return int(f.stem) if f.stem.isdigit() else None
+
+
 @cure("print_clear", "root")
 def _(_a):
-    run(["cancel", "-a"], 15)
+    if not WIN:
+        for one in _stuck():
+            run(["cancel", one], 15)
+        if _stuck():
+            raise Refused("err.nochange")
+        return
+    left = re.search(r"left:([\d,]*)\s*$", ps(TAKE, 90)[1])
+    if left and not left[1]:
+        return
+    ids = {int(x) for x in left[1].split(",") if x} if left else set()
+    run(["net", "stop", "Spooler", "/y"], 60)       # what does not let itself be taken out is taken out with the service still
+    try:
+        for f, paper in [(f, _paper(f)) for f in (core.SYS32 / "spool" / "PRINTERS").glob("*") if f.suffix.lower() in (".spl", ".shd")]:
+            with contextlib.suppress(OSError):
+                if paper in ids or time.time() - f.stat().st_mtime > 1800:      # one that somebody has just sent stays
+                    f.unlink()
+    finally:
+        run(["net", "start", "Spooler"], 60)
+    left = re.search(r"left:([\d,]*)\s*$", ps(STILL, 60, K_J=",".join(map(str, ids)))[1]) if ids else None
+    if left and left[1]:        # with the service on again, it reads its papers again
+        raise Refused("err.nochange")
 
 
 @cure("mount")
@@ -275,8 +338,8 @@ def _windows(kind):
         if not rows and not out:
             return [fault("noprinter")]
         out += [fault("paused", "print_on", name=r["Name"]) for r in rows if r.get("O") or (r.get("S") or 0) & 1]
-        jobs = sum(r.get("J") or 0 for r in rows)
-        return out + ([fault("queue", "print_clear", n=jobs)] if jobs else [])
+        jobs = (psj(f"[pscustomobject]@{{N={STUCK}.Count}}", 40) or [{}])[0].get("N") if any(r.get("J") for r in rows) else 0
+        return ([fault("queue", "print_clear", n=jobs)] if jobs else []) + out
     rows = psj("Get-PnpDevice -PresentOnly -Class ($env:K_C -split ',') -ErrorAction SilentlyContinue | Select-Object @{n='N';e={$_.FriendlyName}},@{n='I';e={$_.InstanceId}},@{n='P';e={[int]$_.Problem}},@{n='C';e={$_.Class}}", 60, K_C=",".join(CLASSES[kind]))
     if kind == "wifi":
         rows = [r for r in rows if re.search(r"(?i)wi-?fi|wireless|802\.11|wlan", r.get("N") or "")]
@@ -428,21 +491,31 @@ def _mac(kind):
             return [fault("mute", "sound_mac", mic=False)]
         return [fault("low", "sound_mac", mic=kind == "mic", n=int(m[1]))] if m and int(m[1]) < 10 else []
     if kind == "bluetooth":
-        t = run(["system_profiler", "SPBluetoothDataType"], 30)[1]
-        return [fault("none")] if not t.strip() else [fault("off", open="x-apple.systempreferences:com.apple.BluetoothSettings")] if re.search(r"State: Off", t) else []
+        t = run(["system_profiler", "SPBluetoothDataType", "-json"], 30)[1]
+        if not re.search(r'"(controller_properties|local_device_title)"', t):
+            return [fault("none")] if _asked(t, "SPBluetoothDataType") else []
+        return [fault("off", open="x-apple.systempreferences:com.apple.BluetoothSettings")] if re.search(r'"(controller_state|general_power)"\s*:\s*"attrib_off"', t, re.I) else []
     if kind == "wifi":
         dev = re.search(r"Wi-Fi\nDevice: (\w+)", run(["networksetup", "-listallhardwareports"], 15)[1])
         return [fault("none")] if not dev else [fault("off", "wifi_mac", dev=dev[1])] if ": Off" in run(["networksetup", "-getairportpower", dev[1]], 15)[1] else []
     if kind == "printer":
-        t = run(["lpstat", "-p"], 15, env={"LC_ALL": "C"})[1]
-        if not t.strip():
+        t = run(["lpstat", "-p"], 15)[1]
+        if not t.strip() or "No destinations" in t:
             return [fault("noprinter")]
         out = [fault("paused", "print_on", name=m) for m in re.findall(r"^printer (\S+) disabled", t, re.M)]
-        jobs = run(["lpstat", "-o"], 15)[1].splitlines()
-        return out + ([fault("queue", "print_clear", n=len(jobs))] if jobs and out or len(jobs) > 3 else [])
+        jobs = _stuck()
+        return ([fault("queue", "print_clear", n=len(jobs))] if jobs else []) + out      # first: with the printer on again, the old papers would come out
     if kind == "camera":
-        return [] if "Camera" in run(["system_profiler", "SPCameraDataType"], 30)[1] else [fault("none")]
+        return [fault("none")] if _asked(run(["system_profiler", "SPCameraDataType", "-json"], 30)[1], "SPCameraDataType") else []
     return []
+
+
+def _asked(text, kind):
+    """Did it answer, and was the answer that there is none? An error is not «there is none»."""
+    try:
+        return not any(json.loads(text[text.index("{"):])[kind])
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 @cure("sound_mac")
@@ -465,8 +538,8 @@ def _(a):
 def faults(kind):
     try:
         return (_windows if WIN else _mac if MAC else _linux)(kind)
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
+    except Exception as e:      # one that cannot be looked at does not take away the others, nor is it said to be fine
+        return [fault("unread", why=f"{type(e).__name__}: {e}"[:160])]
 
 
 def again(kind):

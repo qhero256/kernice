@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from core import MAC, WIN, WINDIR, Refused, action, journal, ok, run, set_file, tool, undoes, who
+from core import MAC, WIN, WINDIR, Refused, action, journal, ok, run, set_file, tool, undoes, who, wish
 
 WHAT = ("keyboard", "mouse", "sticky", "big")
 GROUP, BIG, NORMAL = "hands", 48, 24      # the size of a pointer: from where it is big, and the usual one
@@ -147,7 +147,7 @@ def _desktop(what, name):
     def get(place):
         code, out = run(["gsettings", "get", *place], 10)
         return None if code else out.strip()
-    way = _settings(what, get, lambda place, value: ["gsettings", "set", *place, value], [r for r in rows if r is rows[-1] or get(r[0]) is not None])
+    way = _settings(what, get, lambda place, value: wish(*place, value), [r for r in rows if r is rows[-1] or get(r[0]) is not None])
     if way["on"] is None:
         return None
     if what == "keyboard" and name == "cinnamon":

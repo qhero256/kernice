@@ -7,6 +7,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import stat
 import struct
 import subprocess
@@ -650,6 +651,12 @@ class Saving(unittest.TestCase):
         done = self.save(ids, to, got["scan"])
         self.assertEqual((done["n"], len(done["failed"]), os.listdir(str(other))), (1, len(ids) - 1, []))
 
+    def test_this_pc_by_the_way_of_the_network(self):
+        for name in ("localhost", "LOCALHOST", "127.0.0.1", "127.0.0.9" if not core.MAC else "127.0.0.1", socket.gethostname(), socket.gethostname().upper() + "@SSL"):
+            self.assertTrue(U._ours(name), name)
+        for name in ("192.0.2.7", "2001-db8--7.ipv6-literal.net", "nobody.invalid", "x" * 80):
+            self.assertFalse(U._ours(name), name)
+
     def test_names(self):
         for name, good in (("a/b:c?.txt", "a_b_c_.txt"), ("CON.jpg", "_CON.jpg"), ("..", "_"), ("x. ", "x"), ("", "_"), ("\ud83d.png", "_.png"), (".bashrc", ".bashrc"), ("á" * 300 + ".jpg", "á" * 88 + ".jpg")):
             self.assertEqual(U._clean(name), good)
@@ -711,6 +718,12 @@ class Real(unittest.TestCase):
 
     @unittest.skipUnless(core.WIN, "")
     def test_windows(self):
+        def everything(size):
+            disk_now = U.Disk("\\\\.\\Q:", size)
+            try:
+                return b"".join(disk_now.pull(at, U.MB) for at in range(0, disk_now.size, U.MB))
+            finally:
+                disk_now.close()
         for kind in ("ntfs", "fat32", "exfat"):
             with self.subTest(kind=kind):
                 disk, orders = TMP / f"{kind}.vhd", TMP / "orders.txt"
@@ -722,15 +735,36 @@ class Real(unittest.TestCase):
                     self.empty(box)
                     d, p = disks.part("Q")
                     got = U.look_action(QUIET, {"part": "Q"})
-                    names = {r["name"]: r["id"] for r in got["rows"] if r["path"] == "Trip"}
-                    self.named(THINGS, names)
+                    names, sure = ({r["name"]: r[k] for r in got["rows"] if r["path"] == "Trip"} for k in ("id", "whole"))
+                    lost = [n for n in THINGS if n not in names and "_" + n[1:] not in names]
+                    if lost:        # Windows wrote on all of it before anybody looked: it is not in the list, and it says how many
+                        now = everything(p["size"])
+                        cards = [now[at:at + 1024] for at in range(0, len(now), 1024) if now[at:at + 4] == b"FILE" and now[at + 28:at + 32] == (1024).to_bytes(4, "little")] if kind == "ntfs" else None      # the diary of the disk has the same word, by chance in the same place
+                        named = {n: [c for c in cards or () if n.encode("utf-16-le") in c[:int.from_bytes(c[24:28], "little")]] for n in lost}      # only what the card uses: after it there is some of the one before
+                        known = [n for n in lost if cards is None or named[n]]        # the rest, not even that: its card in the list of the disk is of another file now
+                        over = sum(n["a"]["n"] for n in got["note"] if n["k"] == "ud.over")
+                        self.assertTrue(len(known) <= over and len(lost) < len(THINGS), (lost, {n: [c[:512].hex() for c in x] for n, x in named.items()}, sorted(names), got["note"]))
+                        print(f"  {kind}: Windows wrote over all of {known}, and over the cards of {[n for n in lost if n not in known]}")
                     to = TMP / f"to-{kind}"
                     to.mkdir()
-                    self.assertEqual(U.save_action(QUIET, {"scan": got["scan"], "ids": list(names.values()), "to": str(to)})["n"], len(names))
-                    self.assertEqual([n for n, x in THINGS.items() if (to / (n if n in names else "_" + n[1:])).read_bytes() != x], [])
+                    out = U.save_action(QUIET, {"scan": got["scan"], "ids": list(names.values()), "to": str(to)})
+                    self.assertEqual(out["n"], len(names))
+                    other = [n for n, x in THINGS.items() if n not in lost and (to / (n if n in names else "_" + n[1:])).read_bytes() != x]
+                    if other:       # Windows writes on its own disk when it wants, and may have used the hole: then the data is nowhere, and it was not promised
+                        all_of_it = everything(p["size"])
+                        self.assertEqual([n for n in other if THINGS[n] in all_of_it], [], f"{other} {sure}")
+                        self.assertLessEqual(sum(sure.get(n) == "yes" for n in other), out["hurt"], f"{other} {sure} {out}")        # and it says so
+                        self.assertLess(len(other), 3)
+                        print(f"  {kind}: Windows wrote over {other}")
                     with self.assertRaises(core.Refused) as e:
                         U.save_action(QUIET, {"scan": got["scan"], "ids": [0], "to": "Q:\\"})
                     self.assertEqual(e.exception.key, "err.samedisk")
+                    for name in ("localhost", socket.gethostbyname(socket.gethostname())):       # this same PC, by the way of the network
+                        there = rf"\\{name}\C$\Users\Public"
+                        if os.path.isdir(there):
+                            with self.assertRaises(core.Refused) as e:
+                                U.save_action(QUIET, {"scan": got["scan"], "ids": [0], "to": there})
+                            self.assertEqual(e.exception.key, "err.samedisk", there)
                 finally:
                     orders.write_text(f'select vdisk file="{disk}"\ndetach vdisk\n')
                     subprocess.run(["diskpart", "/s", str(orders)], stdout=subprocess.DEVNULL)

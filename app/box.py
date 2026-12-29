@@ -21,11 +21,13 @@ from pathlib import Path
 
 import core
 import parcels
+import reach
 from core import HOME, LINUX, MAC, USER, WIN, WINDIR, Refused, action, journal, needs_root, ok, run, set_file, tool
 from shred import forbidden
 
 BOXES = USER / "box"
 ROOM = 3 << 30           # what it may write before it is stopped
+SHOWN = (".txt", ".log", ".csv", ".md", ".rtf", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".jpg", ".jpeg", ".png", ".gif", ".heic", ".tif", ".tiff", ".bmp", ".webp")      # on a Mac. Not .html nor .svg: they go out to the internet
 SEEN = re.compile(r"(?i)(autostart|start menu.programs.startup|\.bashrc|\.zshrc|\.profile|\.bash_profile|\.ssh|systemd.user|cron|launchagents|launchdaemons|\\run\b)")
 
 
@@ -92,8 +94,24 @@ def look(_ctx, args):
     elif MAC and what in ("program", "app"):
         m = re.search(r"Authority=(?:Developer ID Application: )?(.+)", run(["codesign", "-dvv", path], 20)[1])
         out["signed"] = m[1] if m and ok(["codesign", "--verify", path], 60) else ""
-    out["can"] = has["on"] and (what in ("program", "script", "document", "app") or what == "windows" and bool(tool("wine")) or what == "java" and bool(tool("java")) or has["how"] == "machine")
+    needs = {"windows": "wine", "java": "java"}.get(what)
+    out["can"] = has["on"] and (has["how"] == "machine" or _command(path, what, Path(path).parent) is not None and (not needs or bool(tool(needs))))
+    if _caged(path, what):
+        out.update(can=False, why="err.boxcaged")
+    if MAC and what == "document":
+        out["wall"] = {**has, "net": False}
     return out
+
+
+def _caged(path, what):
+    """The apps that come with the cage of Apple: it does not let one cage go inside another, and they die when they start."""
+    if not MAC or what not in ("app", "program"):
+        return False
+    import plistlib
+    text = run(["codesign", "-d", "--entitlements", "-", "--xml", path], 30)[1]
+    with contextlib.suppress(Exception):
+        return plistlib.loads(text[text.index("<?xml"):text.index("</plist>") + 8].encode()).get("com.apple.security.app-sandbox") is True
+    return False
 
 
 def _path(args):
@@ -101,6 +119,8 @@ def _path(args):
     if not isinstance(p, str) or "\0" in p or not os.path.isabs(p) or not os.path.exists(p):
         raise Refused("err.nofile")
     p = os.path.realpath(p)
+    if not os.path.isdir(p) and not os.path.isfile(p):       # a pipe or a device: reading it never ends
+        raise Refused("err.nofile")
     if os.path.isdir(p) and not p.endswith(".app") and forbidden(p):
         raise Refused("err.system")
     return p
@@ -168,7 +188,8 @@ def _linux(cmd, box, home, net, env, screen):
     os.close(w)
     info, tell, wait, free = *os.pipe(), *os.pipe()
     more = ["--info-fd", str(tell), "--block-fd", str(wait)] if net else []
-    p = subprocess.Popen([*limit, tool("bwrap"), *b[1:], *more, "--seccomp", str(r), "--", *cmd], pass_fds=(r, tell, wait) if net else (r,), stdin=subprocess.DEVNULL, stdout=open(box / "said.txt", "wb"), stderr=subprocess.STDOUT, start_new_session=True)
+    with open(box / "said.txt", "wb") as said:
+        p = subprocess.Popen([*limit, tool("bwrap"), *b[1:], *more, "--seccomp", str(r), "--", *cmd], pass_fds=(r, tell, wait) if net else (r,), stdin=subprocess.DEVNULL, stdout=said, stderr=subprocess.STDOUT, start_new_session=True)
     for fd in (r, tell, wait):
         os.close(fd)
     try:
@@ -379,6 +400,7 @@ def _profile(home, net):
 (deny file-write*)(allow file-write* (subpath {q(home)}) (subpath "/dev") (regex #"^/private/var/folders/.*/(T|C)/"))
 (deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/root"))(allow file-read* (subpath {q(home)}))(allow file-read-metadata)
 {'(deny network-outbound (remote ip "localhost:*"))(deny network* (remote unix-socket))(allow network-outbound (literal "/private/var/run/mDNSResponder"))' if net else '(deny network*)'}
+(deny lsopen)(deny job-creation)(when (defined? 'file-mount) (deny file-mount))
 (deny appleevent-send)(deny process-info* (target others))(deny signal (target others))(deny iokit-set-properties)(deny system-privilege)(deny nvram*)
 (deny mach-lookup (global-name "com.apple.pasteboard.1") (global-name "com.apple.pboard") (global-name "com.apple.tccd") (global-name "com.apple.security.agent") (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))
 """
@@ -418,7 +440,7 @@ def _command(path, what, inside):
         cmd = _viewer(path)
         return [*cmd[:-1], at] if cmd else None
     if what == "document" and MAC:
-        return ["/System/Applications/TextEdit.app/Contents/MacOS/TextEdit", at] if low.endswith((".txt", ".rtf", ".html", ".doc", ".docx")) else ["/System/Applications/Preview.app/Contents/MacOS/Preview", at]
+        return ["/usr/bin/qlmanage", "-p", at] if low.endswith(SHOWN) else None
     return None
 
 
@@ -428,6 +450,8 @@ def go(ctx, args):
     what, has = kind(path), wall()
     if not has["on"]:
         raise Refused("err.nobox")
+    if _caged(path, what):
+        raise Refused("err.boxcaged")
     if LINUX and net and not tool("slirp4netns"):
         raise Refused("err.nobox")
     size = core.size_of(path)
@@ -435,9 +459,18 @@ def go(ctx, args):
         raise Refused("err.space", need=size + (1 << 30), free=shutil.disk_usage(HOME).free)
     empty()
     bid = secrets.token_hex(6)
+    try:
+        return _go(ctx, args, path, what, net, has, bid)
+    except BaseException:       # it did not get to open: a dangerous file is not left there
+        _burn(bid)
+        raise
+
+
+def _go(ctx, args, path, what, net, has, bid):
     box = BOXES / bid
     home = box / "home"
     home.mkdir(parents=True, mode=0o700)
+    core.save(box / "by", str(os.getpid()))
     ctx.say("bx.building")
     to = home / os.path.basename(path)
     if os.path.isdir(path):
@@ -446,12 +479,13 @@ def go(ctx, args):
         shutil.copyfile(path, to)
         if not WIN:
             os.chmod(to, 0o700)
+    if ctx.stop.is_set():
+        raise Refused("job.stopped")
     if has["how"] == "machine":
         _machine(box, os.path.basename(path), net)
         return {"machine": True, "id": bid}
     cmd = _command(path, what, home)
     if not cmd:
-        _burn(bid)
         raise Refused("err.boxkind")
     before, screen, x, p = _walk(home), "", None, None
     try:
@@ -466,12 +500,15 @@ def go(ctx, args):
         elif MAC:
             e = {"HOME": str(home), "TMPDIR": str(home / "tmp"), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "USER": "box", "LANG": os.environ.get("LANG", "en_US.UTF-8")}
             (home / "tmp").mkdir()
-            p = subprocess.Popen([tool("sandbox-exec"), "-p", _profile(os.path.realpath(home), net), *cmd], cwd=home, env=e, stdin=subprocess.DEVNULL, stdout=open(box / "said.txt", "wb"), stderr=subprocess.STDOUT, start_new_session=True)
+            cage = [] if what == "document" else [tool("sandbox-exec"), "-p", _profile(os.path.realpath(home), net)]       # the quick look of Apple goes into a cage of its own as soon as it starts
+            p = subprocess.Popen([*cage, *cmd], cwd=home, env=e, stdin=subprocess.DEVNULL, stdout=open(box / "said.txt", "wb"), stderr=subprocess.STDOUT, start_new_session=True)
         else:
             p = _container(cmd, box, home, net)
         ctx.say("bx.open", name=os.path.basename(path))
         began, full = time.time(), _follow(ctx, p, home, x)
     finally:
+        if p and p.poll() is None:
+            _end(p)
         for other in (x, getattr(p, "card", None)):
             if other:
                 other.kill()
@@ -557,7 +594,7 @@ def keep(_ctx, args):
     home, to = BOXES / _bid(args) / "home", args.get("to") or str(next((HOME / n for n in ("Downloads", "Descargas", "Desktop") if (HOME / n).is_dir()), HOME))
     if not isinstance(to, str) or not os.path.isdir(to):
         raise Refused("err.nofile")
-    done = []
+    to, done = os.path.abspath(to), []
     for n in (args.get("names") or [])[:300]:
         src = os.path.normpath(os.path.join(home, str(n)))
         if not src.startswith(str(home) + os.sep) or os.path.realpath(src) != os.path.join(os.path.realpath(home), os.path.relpath(src, home)) or not os.path.isfile(src):
@@ -567,6 +604,7 @@ def keep(_ctx, args):
         while os.path.lexists(dst):
             dst, i = os.path.join(to, f"{base} ({i}){ext}"), i + 1
         shutil.copyfile(src, dst)
+        reach.brand(dst)        # Windows and macOS will ask before opening it, as with anything from the internet
         done.append(dst)
     return {"done": done}
 
@@ -587,11 +625,30 @@ def burn(_ctx, args):
     return {"gone": _burn(_bid(args))}
 
 
+def _lived_in(b):
+    """Another Kernice, or the machine of Windows, still has it open."""
+    if (b / "box.wsb").exists():
+        return "windowssandbox" in run(["tasklist", "/fo", "csv", "/nh"], 30)[1].lower()
+    by = core.read(b / "by")
+    if not by.isdigit() or int(by) == os.getpid() or time.time() - b.stat().st_mtime > 2 * 86400:       # by then the number is of another one
+        return False
+    if WIN:
+        import win
+        return any(p[0] == int(by) for p in win.processes())
+    try:
+        os.kill(int(by), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
 def empty(hours=0):
     """The boxes of before."""
     for b in BOXES.glob("*") if BOXES.is_dir() else ():
         with contextlib.suppress(OSError):
-            if re.fullmatch(r"[0-9a-f]{12}", b.name) and time.time() - b.stat().st_mtime > hours * 3600 and not any(t.name == b.name for t in threading.enumerate()):
+            if re.fullmatch(r"[0-9a-f]{12}", b.name) and (not hours or time.time() - b.stat().st_mtime > hours * 3600) and not any(t.name == b.name for t in threading.enumerate()) and not _lived_in(b):
                 _burn(b.name)
 
 
@@ -625,8 +682,8 @@ def on(ctx, _args):
     if core.read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1" and not any("bwrap" in core.read(p) for p in Path("/etc/apparmor.d").glob("*bwrap*")) and tool("apparmor_parser"):
         f = "/etc/apparmor.d/kernice-bwrap"
         extra = next((p for p in ("/usr/share/apparmor/extra-profiles/bwrap-userns-restrict",) if os.path.isfile(p)), None)
-        journal().add("bx.on", "cmd", {"at": "bwrap", "back": ["apparmor_parser", "-R", f], "may_fail": True}, "box")
         set_file("bx.on", f, core.raw(extra) if extra else ALLOW, "box")
+        journal().add("bx.on", "cmd", {"at": "bwrap", "back": ["apparmor_parser", "-R", f], "may_fail": True}, "box")        # the last one goes back first: it needs the file
         if not ok(["apparmor_parser", "-r", f], 60):
             journal().undo("box")
             raise Refused("err.failed", why="apparmor")

@@ -5,15 +5,21 @@ from __future__ import annotations
 
 import re
 
-from core import Refused, journal, run, tool, undoes
+from core import Refused, journal, read, run, tool, undoes
 
 QUIET = {"DEBIAN_FRONTEND": "noninteractive"}
 WAIT = ["-o", "DPkg::Lock::Timeout=120"]        # the updates of the system could be at it
 PUT = {"apt-get": [*WAIT, "-y", "--no-remove", "--no-install-recommends", "-o", "Dpkg::Options::=--force-confold", "install"], "dnf": ["-y", "install"], "zypper": ["-n", "install"], "pacman": ["-S", "--noconfirm", "--needed"]}
 
 
+RULES = {"debian": "apt-get", "ubuntu": "apt-get", "fedora": "dnf", "rhel": "dnf", "centos": "dnf", "suse": "zypper", "opensuse": "zypper", "arch": "pacman"}
+
+
 def manager():
-    return next((t for t in PUT if tool(t)), None)
+    """The one that rules in this system: an apt-get can also be in a Fedora, as one more program, and there it is of no use."""
+    me = dict(re.findall(r"^(ID|ID_LIKE)=[\"']?([^\"'\n]*)", read("/etc/os-release"), re.M))
+    mine = next((RULES[w] for w in f"{me.get('ID', '')} {me.get('ID_LIKE', '')}".split() if w in RULES), "")
+    return mine if mine and tool(mine) else next((t for t in PUT if tool(t)), None)
 
 
 def have():
@@ -64,9 +70,12 @@ def _out(t, names):
             return False
         code, text = run(["apt-get", *WAIT, "-y", "purge", *names], 1800, env=QUIET)
     else:
-        test, real = (["pacman", "-Rnp"], ["pacman", "-Rn", "--noconfirm"]) if t == "pacman" else (["rpm", "-e", "--test"], ["rpm", "-e"])
-        if run([*test, *names], 120)[0]:
+        test, real = (["pacman", "-Rp"], ["pacman", "-Rn", "--noconfirm"]) if t == "pacman" else (["rpm", "-e", "--test"], ["rpm", "-e"])
+        code, text = run([*test, *names], 120)
+        if code and re.search(r"needed by|required by|breaks dependency", text):
             return False
+        if code:
+            raise OSError(text[-200:])
         code, text = run([*real, *names], 1800)
     if code:
         raise OSError(text[-200:])
@@ -74,7 +83,8 @@ def _out(t, names):
 
 
 @undoes("packages")
-def _back(d):
+def take(d):
+    """Takes out what is written there, except what something else needs now."""
     t, now = manager(), have()
     left = [n for n in d["new"] if re.fullmatch(r"[A-Za-z0-9][\w.+:-]*", n) and (n in now or t != "apt-get" and any(_bare(x) == n for x in now))]
     if not left or _out(t, left):

@@ -15,10 +15,13 @@ import random
 import re
 import secrets
 import shutil
+import stat
+import sys
 import time
 from pathlib import Path
 
-from core import HOME, LINUX, MAC, STATE, WIN, Refused, action, journal, load, many, needs_root, ok, ps, psj, read, run, save, tool, undoes
+import core
+from core import HOME, LINUX, MAC, STATE, WIN, Refused, action, journal, load, many, needs_root, ps, psj, raw, read, run, save, set_file, tool, undoes, unescaped
 
 if WIN:
     import ctypes
@@ -48,7 +51,7 @@ def judge(d):
         put(2, "dk.media", n=d["media"])
     if d.get("wear") is not None and d["wear"] >= 80:
         put(3 if d["wear"] >= 100 else 2, "dk.wear", n=d["wear"])
-    if d.get("temp") and d["temp"] >= 60:
+    if d.get("temp") and d["temp"] >= (75 if d.get("bus") == "nvme" or d.get("ssd") else 60):      # an SSD works well at 65 °C, a disk that turns does not
         put(2, "dk.hot", n=d["temp"])
     if (d.get("hours") or 0) > 40000 and not d.get("ssd"):
         put(1, "dk.old", n=round(d["hours"] / 8760))
@@ -122,8 +125,8 @@ def _windows_disks():
     out, system = [], os.environ.get("SystemDrive", "C:")[0].upper()
     for d in psj(WIN_DISKS, 90):
         parts = [{"id": v["L"], "at": v["L"] + ":\\", "label": v.get("Label") or "", "fs": str(v.get("Fs") or ""), "size": int(v.get("Size") or 0), "free": int(v.get("Free") or 0), "dirty": v.get("Health") not in ("Healthy", "", None)} for v in many(d.get("V"))]
-        out.append(judge({"id": str(d["Id"]), "name": str(d["Name"] or "").strip(), "bus": d.get("Bus") or "", "size": int(d.get("Size") or 0), "ssd": d.get("Kind") == 4, "usb": d.get("Bus") == "USB", "system": any(p["id"] == system for p in parts), "parts": parts,
-                          "said": d.get("Health") is not None, "failing": d.get("Health") == 2, "wear": d.get("Wear"), "temp": d.get("Heat") or None, "hours": d.get("Hours"), "media": d.get("Bad") if d.get("Kind") != 4 else None}))
+        out.append(judge({"id": str(d["Id"]), "name": str(d["Name"] or "").strip(), "bus": d.get("Bus") or "", "size": int(d.get("Size") or 0), "ssd": d.get("Kind") == 4, "sure": d.get("Kind") in (3, 4), "usb": d.get("Bus") == "USB", "system": any(p["id"] == system for p in parts), "parts": parts,
+                          "said": d.get("Health") in (0, 1, 2), "failing": d.get("Health") in (1, 2), "wear": d.get("Wear"), "temp": d.get("Heat") or None, "hours": d.get("Hours"), "media": d.get("Bad") if d.get("Kind") != 4 else None}))
     return out
 
 
@@ -151,7 +154,7 @@ def _mac_disks():
 
 def listing():
     rows = _windows_disks() if WIN else _mac_disks() if MAC else _linux_disks()
-    waiting = load(STATE / "disk-boot.json", [])
+    waiting = pending()
     for d in rows:
         for p in d["parts"]:
             p["how"] = method(d, p)
@@ -219,6 +222,12 @@ class Raw:
                 return n.value
             win.k32.GetFileSizeEx(w.HANDLE(self.h), ctypes.byref(n))
             return n.value
+        if MAC and stat.S_ISCHR(os.fstat(self.h).st_mode):       # a Mac does not give the size of a disk at its end: it is asked for
+            import fcntl
+            one, many = bytearray(4), bytearray(8)
+            fcntl.ioctl(self.h, 0x40046418, one)         # DKIOCGETBLOCKSIZE
+            fcntl.ioctl(self.h, 0x40086419, many)        # DKIOCGETBLOCKCOUNT
+            return int.from_bytes(one, sys.byteorder) * int.from_bytes(many, sys.byteorder)
         return os.lseek(self.h, 0, os.SEEK_END)
 
     def read(self, pos, size=MB):
@@ -267,7 +276,7 @@ def scan(ctx, args):
     if not blocks:
         raise Refused("err.nodisk")
     spots = range(blocks) if whole else sorted({blocks * n // 1500 for n in range(1500)})
-    cells, bad, slow, times = [0] * CELLS, [], 0, []
+    cells, bad, lost, slow, times = [0] * CELLS, [], 0, 0, []      # lost: places of 1 MB that could not be read
     began = told = time.monotonic()
     try:
         for n, b in enumerate(spots):
@@ -275,13 +284,15 @@ def scan(ctx, args):
             cell = b * CELLS // blocks
             if took is None:
                 cells[cell] = 3
+                lost += 1
                 for piece in range(256):      # the exact places, each one tried once: insisting is what finishes a disk off
                     if ctx.stop.is_set() or len(bad) >= 256:
                         break
                     if r.read(b * MB + piece * 4096, 4096) is None:
                         bad.append(b * MB + piece * 4096)
-                if len({x // MB for x in bad}) >= 40:
+                if lost >= 40:
                     ctx.say("dk.enough")
+                    whole = False
                     break
             else:
                 times.append(took)
@@ -300,7 +311,7 @@ def scan(ctx, args):
     finally:
         r.close()
     times.sort()
-    return {"map": cells, "bad": len(bad), "where": bad[:64], "slow": slow, "files": owners(d, bad[:24]), "mbs": round(len(times) * MB / sum(times) / 1e6) if times else 0, "whole": whole and not ctx.stop.is_set(), "took": round(time.monotonic() - began), "read": len(times)}
+    return {"map": cells, "bad": max(len(bad), lost), "where": bad[:64], "slow": slow, "files": owners(d, bad[:24]), "mbs": round(len(times) * MB / sum(times) / 1e6) if times else 0, "whole": whole and not ctx.stop.is_set(), "took": round(time.monotonic() - began), "read": len(times)}
 
 
 def owners(d, spots):
@@ -309,18 +320,19 @@ def owners(d, spots):
     if not spots:
         return []
     if WIN:
-        rows = psj("Get-Partition -DiskNumber $env:K_N | Where-Object DriveLetter | Select-Object DriveLetter,Offset,Size", 30, K_N=d["id"])
+        rows = psj("Get-Partition -DiskNumber $env:K_N | Where-Object DriveLetter | Select-Object DriveLetter,Offset,Size,@{n='Unit';e={($_ | Get-Volume).AllocationUnitSize}}", 40, K_N=d["id"])
         for s in spots:
             for p in rows:
                 if p["Offset"] <= s < p["Offset"] + p["Size"]:
-                    cluster = (s - p["Offset"]) // 4096
+                    cluster = (s - p["Offset"]) // (p.get("Unit") or 4096)
                     out |= {m.strip() for m in re.findall(r"\s(\\[^\r\n]+)$", run(["fsutil", "volume", "querycluster", f"{p['DriveLetter']}:", str(cluster)], 60)[1], re.M)}
     elif LINUX and tool("debugfs"):
         for p in d["parts"]:
             start = _num(f"/sys/class/block/{p['id']}/start")
             if start is None or p["fs"] not in ("ext2", "ext3", "ext4"):
                 continue
-            mine = [(s - start * 512) // 4096 for s in spots if start * 512 <= s < start * 512 + p["size"]]
+            unit = re.search(r"^Block size:\s+(\d+)", run(["dumpe2fs", "-h", f"/dev/{p['id']}"], 60)[1], re.M)
+            mine = [(s - start * 512) // int(unit[1] if unit else 4096) for s in spots if start * 512 <= s < start * 512 + p["size"]]
             if mine:
                 got = run(["debugfs", "-R", "icheck " + " ".join(map(str, mine)), f"/dev/{p['id']}"], 300)[1]
                 inodes = sorted(set(re.findall(r"^\d+\s+(\d+)$", got, re.M)))
@@ -360,7 +372,7 @@ def speed(ctx, args):
     if free < 512 * MB:
         raise Refused("err.space", need=512 * MB, free=free)
     f = folder / f".kernice-{secrets.token_hex(4)}.tmp"
-    data = os.urandom(MB)      # with zeros, many disks cheat
+    data, over = os.urandom(MB), core.litter(f)      # with zeros, many disks cheat
     try:
         ctx.say("dk.writing")
         t = time.perf_counter()
@@ -388,8 +400,7 @@ def speed(ctx, args):
     except OSError as e:
         raise Refused("err.failed", why=str(e)) from e
     finally:
-        with contextlib.suppress(OSError):
-            f.unlink()
+        over()
     ctx.bar(1)
     iops = round(len(jumps) / max(1e-6, sum(jumps)))
     good = (300, 3000) if d["ssd"] else (60, 60)
@@ -402,6 +413,18 @@ def _fits(d, args):
         raise Refused("err.copyfirst")
 
 
+FINE = ("NoErrorsFound", "ErrorsFixed")
+
+
+def glance(letter):
+    """What Windows says of a disk, looking at it in use."""
+    code, text = ps("(Repair-Volume -DriveLetter $env:K_L -Scan -ErrorAction Stop).ToString(); if(!$?){exit 1}", 7200, K_L=letter)
+    text = text.strip()
+    if code or text not in (*FINE, "ErrorsFound", "SpotFixNeeded", "FullRepairNeeded"):
+        raise Refused("err.failed", why=text[-160:])
+    return text
+
+
 @action("disk_check", "root")
 def check(ctx, args):
     """Looks for errors with the disk in use. What it finds is written down; repairing is another order."""
@@ -410,10 +433,8 @@ def check(ctx, args):
     ctx.say("dk.checking", name=p["label"] or p["at"] or p["id"])
     fs = p["fs"].lower()
     if WIN:
-        text = ps("(Repair-Volume -DriveLetter $env:K_L -Scan -ErrorAction Stop).ToString()", 7200, K_L=p["id"])[1].strip()
-        if text not in ("NoErrorsFound", "ErrorsFound", "ErrorsFixed", "ScanFailed", "SpotFixNeeded", "FullRepairNeeded"):
-            raise Refused("err.failed", why=text[-160:])
-        return {"clean": text in ("NoErrorsFound", "ErrorsFixed"), "said": text}
+        text = glance(p["id"])
+        return {"clean": text in FINE, "said": text}
     if MAC:
         code, text = run(["diskutil", "verifyVolume", p["at"] or p["id"]], 7200, line=ctx.line)
         return {"clean": code == 0, "said": text[-300:]}
@@ -424,7 +445,9 @@ def check(ctx, args):
         text = run(["dumpe2fs", "-h", f"/dev/{p['id']}"], 60)[1] if fs.startswith("ext") else ""
         errors = re.search(r"FS Error count:\s+([1-9]\d*)", text)
         state = re.search(r"Filesystem state:\s+(.+)", text)
-        return {"clean": not errors and "error" not in (state[1] if state else ""), "said": errors[0] if errors else (state[1] if state else "")}
+        if not state:      # nobody has looked: that is not «all in order»
+            raise Refused("err.nofs" if fs.startswith("ext") else "err.inuse", name=p["fs"] if fs.startswith("ext") else p["label"] or p["at"])
+        return {"clean": not errors and "error" not in state[1], "said": errors[0] if errors else state[1]}
     tools = {"ext2": ["e2fsck", "-fn"], "ext3": ["e2fsck", "-fn"], "ext4": ["e2fsck", "-fn"], "vfat": ["fsck.fat", "-n"], "exfat": ["fsck.exfat", "-n"], "xfs": ["xfs_repair", "-n"], "f2fs": ["fsck.f2fs", "--dry-run"]}
     if fs not in tools or not tool(tools[fs][0]):
         raise Refused("err.nofs", name=p["fs"])
@@ -448,8 +471,7 @@ def repair(ctx, args):
         code = got[0].get("ReturnValue") if got else None
         if code == 1:
             now = win.get(BOOT, "BootExecute")
-            if old != now:
-                journal().add("hi.check", "chkdsk", {"at": f"chkdsk {p['id']}", "old": old, "new": now}, "disk")
+            _asked(p["id"], old or [], now or [])
             _waits(p["id"])
             return {"boot": True}
         if code == 0:
@@ -458,25 +480,36 @@ def repair(ctx, args):
     if MAC:
         if p["at"] == "/":
             code, text = run(["diskutil", "verifyVolume", "/"], 7200, line=ctx.line)
-            return {"boot": False, "fixed": code == 0, "recovery": code != 0, "said": text[-300:]}
+            if code:
+                raise Refused("err.macdisk")      # the disk it has started from can only be repaired from outside
+            return {"boot": False, "fixed": False, "said": text[-300:]}
         code, text = run(["diskutil", "repairVolume", p["id"]], 7200, line=ctx.line)
         if code:
             raise Refused("err.failed", why=text[-160:])
         return {"boot": False, "fixed": True}
     if how == "boot":
-        if not ok(["tune2fs", "-E", "force_fsck", f"/dev/{p['id']}"], 30):
-            c = re.search(r"Mount count:\s+(\d+)", run(["dumpe2fs", "-h", f"/dev/{p['id']}"], 30)[1])      # an old e2fsprogs: «it is due»
-            old = re.search(r"Maximum mount count:\s+(-?\d+)", run(["dumpe2fs", "-h", f"/dev/{p['id']}"], 30)[1])
-            if not c or not old:
-                raise Refused("err.failed", why="tune2fs")
-            journal().add("hi.check", "cmd", {"at": f"fsck {p['id']}", "back": ["tune2fs", "-c", old[1], f"/dev/{p['id']}"]}, "disk")
-            if not ok(["tune2fs", "-c", "1", "-C", "2", f"/dev/{p['id']}"], 30):
-                raise Refused("err.failed", why="tune2fs")
+        # «It is due»: the mark of a disk with faults is lost when it is let go of in order, and it cannot be taken back; this lasts, can be taken back,
+        # and the count starts again after the check, so the start after that one is a normal one
+        text = run(["dumpe2fs", "-h", f"/dev/{p['id']}"], 30)[1]
+        c, old = re.search(r"^Mount count:\s+(\d+)", text, re.M), re.search(r"^Maximum mount count:\s+(-?\d+)", text, re.M)
+        if not c or not old:
+            raise Refused("err.failed", why="dumpe2fs")
+        top = int(old[1]) if int(old[1]) > 0 else 30
+        rid = journal().add("hi.check", "cmd", {"at": f"fsck {p['id']}", "back": ["tune2fs", "-c", old[1], "-C", c[1], lasting(p["id"])]}, "disk")
+        code, text = run(["tune2fs", "-c", str(top), "-C", str(top * 2), f"/dev/{p['id']}"], 30)      # twice: with less than that, a laptop on battery leaves it for another day
+        if code:
+            journal().undo(ids=[rid] if rid else [])
+            raise Refused("err.failed", why=text[-160:])
+        now = raw("/etc/fstab") if os.path.isfile("/etc/fstab") else ""
+        if now:
+            set_file("hi.check", "/etc/fstab", looked_at(now, p["at"]), "disk")
         _waits(p["id"])
         return {"boot": True}
     if fs == "btrfs":
         code, text = run(["btrfs", "scrub", "start", "-B", p["at"]], 36000, line=ctx.line)      # it repairs from the good copy, if there is one
-        return {"boot": False, "fixed": code == 0, "said": text[-300:]}
+        if code or re.search(r"(uncorrectable|unverified)\D+[1-9]", text):
+            raise Refused("err.failed", why=text.strip()[-160:])
+        return {"boot": False, "fixed": True, "said": text[-300:]}
     if p["at"] or how != "live":
         raise Refused("err.nofs", name=p["fs"])
     tools = {"ext": ["e2fsck", "-fy", *(["-c"] if deep else [])], "vfat": ["fsck.fat", "-a"], "exfat": ["fsck.exfat", "-p"], "xfs": ["xfs_repair"], "f2fs": ["fsck.f2fs", "-f"]}
@@ -484,16 +517,46 @@ def repair(ctx, args):
     if not tool(cmd[0]):
         raise Refused("err.nofs", name=p["fs"])
     code, text = run([*cmd, f"/dev/{p['id']}"], 36000, line=ctx.line)
-    if code not in (0, 1, 2):
+    if fs == "xfs" and code == 2:
+        raise Refused("err.halfway")
+    if code not in {"vfat": (0, 1), "xfs": (0,), "f2fs": (0,)}.get(fs, (0, 1, 2)):
         raise Refused("err.failed", why=text[-160:])
     return {"boot": False, "fixed": True}
+
+
+def lasting(pid):
+    """The name of a part that is still its own when another disk is plugged in and the letters change."""
+    for f in Path("/dev/disk/by-uuid").glob("*"):
+        if os.path.realpath(f) == f"/dev/{pid}":
+            return str(f)
+    return f"/dev/{pid}"
 
 
 BOOT = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager"
 
 
+def looked_at(text, at):
+    """The list of disks with that one to be checked at the start: with a 0 at the end of its line, the system never looks at it."""
+    lines = text.split("\n")
+    for n, line in enumerate(lines):
+        f = line.split()
+        if len(f) < 4 or f[0].startswith("#") or unescaped(f[1]) != at or any(x.startswith("#") for x in f[4:6]):
+            continue
+        turn = "1" if at == "/" else "2"
+        if len(f) < 6:
+            lines[n] = line.rstrip() + (" 0" if len(f) == 4 else "") + f" {turn}"
+        else:
+            lines[n] = re.sub(r"^(\s*(?:\S+\s+){5})0(?=\s|$)", rf"\g<1>{turn}", line)
+    return "\n".join(lines)
+
+
+def pending():
+    """The parts that are waiting for the next start to be checked."""
+    return load(STATE / "disk-boot.json", []) if (STATE / "disk-boot.json").exists() and settled() else []
+
+
 def _waits(pid):
-    save(STATE / "disk-boot.json", sorted({*load(STATE / "disk-boot.json", []), pid}))
+    save(STATE / "disk-boot.json", sorted({*pending(), pid}))
     save(STATE / "disk-boot-at.json", {"t": time.time(), "boot": boot_id()})
 
 
@@ -510,41 +573,76 @@ def boot_id():
     return run(["sysctl", "-n", "kern.bootsessionuuid"], 5)[1].strip()
 
 
+def _asked(pid, old, new):
+    """Writes down what Windows has put in its list of the start. Asked twice, the second time only adds to the same note."""
+    if old == new:
+        return
+    at = f"chkdsk {pid}"
+    row = next((r for r in journal().rows() if r["kind"] == "chkdsk" and r["data"]["at"] == at), None)
+    mine = row["data"]["add"] if row else []
+    data = {"at": at, "add": mine + [x for x in new if x not in old and x not in mine], "gone": (row["data"]["gone"] if row else []) + [x for x in old if x not in new and x not in mine]}
+    if row:
+        journal().change(row["id"], data)
+    else:
+        journal().add("hi.check", "chkdsk", data, "disk")
+
+
 @undoes("chkdsk")
 def _unchkdsk(d):
     """Only if it is still waiting: after a start Windows itself has taken it out of the list."""
-    if win.get(BOOT, "BootExecute") == d["new"]:
-        win.put(BOOT, "BootExecute", d["old"], win.winreg.REG_MULTI_SZ)
+    now = win.get(BOOT, "BootExecute") or []
+    if any(x in now for x in d["add"]):
+        left = [x for x in now if x not in d["add"]]
+        win.put(BOOT, "BootExecute", [x for x in d["gone"] if x not in left] + left, win.winreg.REG_MULTI_SZ)
 
 
 @action("disk_cancel", "root")
 def cancel(_ctx, _args):
     done, failed = journal().undo("disk")
-    for n in ("disk-boot.json", "disk-boot-at.json"):
+    for n in ("disk-boot.json", "disk-boot-at.json", "disk-said.json"):
         with contextlib.suppress(OSError):
             (STATE / n).unlink()
     return {"undone": len(done), "failed": failed}
 
 
-def after_start():
-    """What the repair of the last start said, once: None if nothing was waiting or the PC has not been restarted yet."""
-    note = load(STATE / "disk-boot-at.json", {})
-    if not note or note.get("boot") == boot_id():
-        return None
-    if WIN:
-        rows = psj("Get-WinEvent -FilterHashtable @{LogName='Application';ProviderName='Microsoft-Windows-Wininit','Chkdsk';Id=1001,26226,26214,26212;StartTime=[DateTimeOffset]::FromUnixTimeSeconds([long]$env:K_T).LocalDateTime} -MaxEvents 3"
-                   " | ForEach-Object { [pscustomobject]@{M=$_.Message} }", 40, K_T=str(int(note["t"])))
-        said = "\n".join(r["M"] or "" for r in rows)
-    elif LINUX:
-        said = run(["journalctl", "-b", "--no-pager", "-o", "cat", "-t", "systemd-fsck", "-n", "40"], 20)[1] + "\n" + read("/run/initramfs/fsck.log")
+def _well(letter):
+    """Is this disk well? The «health» that Windows shows says yes even with a broken one, so the disk itself is looked at."""
+    try:
+        return glance(letter) in FINE
+    except Refused:         # it is not NTFS
+        return run(["chkdsk", f"{letter}:"], 7200)[0] == 0      # without orders to repair, it only looks: 0, nothing; 3, there are errors
+
+
+def after_start(look=False):
+    """What came of the check of the last start, disk by disk: None if there was none or if the PC has not been restarted yet. «done» is that the system took it and
+    nobody has seen how the disk is; only an administrator can («look»), and then it is «well» or «ill». «undone» is that it was not even done."""
+    if settled():
+        return load(STATE / "disk-said.json", {}) or None
+    note, parts = load(STATE / "disk-boot-at.json", {}), load(STATE / "disk-boot.json", [])
+    if WIN:         # Windows 10 and 11 do it and leave no report of it: what tells is that they have crossed it off their list, and the disk itself
+        left = "\n".join(win.get(BOOT, "BootExecute") or [])
+        how = {p: "undone" if re.search(rf"/p\b.*\\{re.escape(p)}:", left, re.I) else "done" if not look else "well" if _well(p) else "ill" for p in parts}
     else:
-        said = ""
-    return {"parts": load(STATE / "disk-boot.json", []), "said": said.strip()[-3000:]}
+        said = run(["journalctl", "-b", "--no-pager", "-o", "cat", "-t", "systemd-fsck", "-n", "40"], 20)[1] + "\n" + read("/run/initramfs/fsck.log")
+        units = run(["systemctl", "show", "systemd-fsck-root.service", "systemd-fsck@*.service", "-p", "Result"], 20)[1]
+        ill = re.search(r"UNEXPECTED INCONSISTENCY|RUN fsck MANUALLY|fsck failed|exit (?:code|status) (?:[4-9]|\d\d)", said, re.I) or re.search(r"Result=(?!success)\w", units)
+        how = dict.fromkeys(parts, "ill" if ill else "done" if not look else "well" if said.strip() else "undone")
+    return {"t": note["t"], "how": how}
 
 
-@action("disk_seen", "root")
-def _seen(_ctx, _args):
-    return cancel(_ctx, _args)
+def settled():
+    """Nothing is left from the check of another start."""
+    return load(STATE / "disk-boot-at.json", {}).get("boot", boot_id()) == boot_id()
+
+
+def settle(ctx=None):
+    """Once the check is done, the disk goes back to being looked at only when its system says so. How each one is, is kept."""
+    if not settled():
+        if ctx:
+            ctx.say("dk.checking", name=", ".join(load(STATE / "disk-boot.json", [])))
+        out = after_start(look=True)
+        cancel(None, {})
+        save(STATE / "disk-said.json", out)
 
 
 @action("disk_tidy", "root")
@@ -557,7 +655,7 @@ def tidy(ctx, args):
     name, fs = p["label"] or p["at"] or p["id"], p["fs"].lower()
     ctx.say("dk.tidying" if not d["ssd"] else "dk.trimming", name=name)
     if WIN:
-        code, text = run(["defrag", f"{p['id']}:", "/L" if d["ssd"] else "/D", "/U"], 36000, line=ctx.line)
+        code, text = run(["defrag", f"{p['id']}:", "/O" if not d.get("sure") else "/L" if d["ssd"] else "/D", "/U"], 36000, line=ctx.line)
         if code:
             raise Refused("err.failed", why=text[-160:])
         return {"ssd": bool(d["ssd"])}
