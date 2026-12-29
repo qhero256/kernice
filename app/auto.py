@@ -698,7 +698,12 @@ def _restore_user(ctx, args):
     _set_user(ctx, {"on": False})
     games.rescue()
     memory.awake_all() if LINUX else memory.wake(list(memory.SLEPT))
+    import power
+    import shield
     ctx.say("un.back")
+    for f in (lambda: shield._decoys(ctx, {"on": False}), power.cancel):      # what is not in the journal: the guard documents and the time to turn off
+        with contextlib.suppress(OSError, Refused):
+            f()
     return _restore(ctx, args)
 
 

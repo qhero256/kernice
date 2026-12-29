@@ -198,6 +198,36 @@ def drop_tree(path, view=winreg.KEY_WOW64_64KEY):
         winreg.DeleteKeyEx(hive, sub, view)
 
 
+def _new(path):
+    """The first folder of the registry on the way to `path` that is not there yet, or None."""
+    hive, sub = split(path)
+    parts = sub.split("\\")
+    for n in range(1, len(parts) + 1):
+        try:
+            winreg.OpenKey(hive, "\\".join(parts[:n]), 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY).Close()
+        except FileNotFoundError:
+            return path.partition("\\")[0] + "\\" + "\\".join(parts[:n])
+        except OSError:
+            return None
+    return None
+
+
+def _unmake(path, made):
+    """Takes out the folders that were made to write there, from the last one up to `made`, as long as they are empty."""
+    while made and (path + "\\").startswith(made + "\\"):
+        hive, sub = split(path)
+        try:
+            with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                if any(winreg.QueryInfoKey(k)[:2]):
+                    return
+            winreg.DeleteKeyEx(hive, sub, winreg.KEY_WOW64_64KEY)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return
+        path = path.rpartition("\\")[0]
+
+
 def set_reg(key, path, name, value, kind=DWORD, group="boost"):
     hive, sub = split(path)
     old, old_kind = None, kind
@@ -209,7 +239,10 @@ def set_reg(key, path, name, value, kind=DWORD, group="boost"):
     if old == value:
         return
     keep = old.hex() if isinstance(old, bytes) else old
-    journal().add(key, "reg", {"at": f"{path}|{name}", "path": path, "name": name, "old": keep, "type": old_kind, "bin": isinstance(old, bytes), "new": value.hex() if isinstance(value, bytes) else value, "kind": kind}, group)
+    row = {"at": f"{path}|{name}", "path": path, "name": name, "old": keep, "type": old_kind, "bin": isinstance(old, bytes), "new": value.hex() if isinstance(value, bytes) else value, "kind": kind}
+    # The folder may be there because of an earlier change: whichever of them is undone last takes it out.
+    made = _new(path) or next((r["data"]["made"] for r in journal().all() if r["kind"] == "reg" and r["data"].get("made") and (path + "\\").startswith(r["data"]["made"] + "\\")), None)
+    journal().add(key, "reg", {**row, "made": made} if made else row, group)
     put(path, name, value, kind)
 
 
@@ -228,7 +261,9 @@ def del_reg(key, path, name, group="boost"):
 @undoes("reg")
 def _reg(d):
     if d["old"] is None:
-        drop(d["path"], d["name"])
+        if get(d["path"], d["name"]) is not None:       # where Windows does not let it be written, it does not let it be deleted either
+            drop(d["path"], d["name"])
+        _unmake(d["path"], d.get("made"))
     else:
         put(d["path"], d["name"], bytes.fromhex(d["old"]) if d.get("bin") else d["old"], d["type"])
 
@@ -267,12 +302,16 @@ def _service(d):
         raise OSError(out[-200:])
     if d.get("ran"):
         run(["sc", "start", d["at"]], 30)
+    elif d["old"] == "disabled":
+        run(["sc", "stop", d["at"]], 30)
 
 
 def restore_point():
     """A restore point of Windows, if its protection is on. Windows makes one a day at most, unless this is said."""
     key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore"
-    old = get(key, "SystemRestorePointCreationFrequency")
+    if get(key, "RPSessionInterval") == 0:      # it is off, and asking for a point would turn it on
+        return False
+    old, made = get(key, "SystemRestorePointCreationFrequency"), _new(key)
     with contextlib.suppress(OSError):
         put(key, "SystemRestorePointCreationFrequency", 0, DWORD)
     try:
@@ -280,3 +319,4 @@ def restore_point():
     finally:
         with contextlib.suppress(OSError):
             drop(key, "SystemRestorePointCreationFrequency") if old is None else put(key, "SystemRestorePointCreationFrequency", old, DWORD)
+            _unmake(key, made)

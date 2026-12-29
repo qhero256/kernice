@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 import core
+import parcels
 from core import HOME, LINUX, MAC, USER, WIN, WINDIR, Refused, action, journal, needs_root, ok, run, set_file, tool
 from shred import forbidden
 
@@ -620,13 +621,7 @@ def on(ctx, _args):
     if not tool("bwrap") or not tool("Xephyr") or not tool("slirp4netns"):
         ctx.say("bx.installing")
         names = {"apt-get": ["bubblewrap", "xserver-xephyr", "slirp4netns"], "dnf": ["bubblewrap", "xorg-x11-server-Xephyr", "slirp4netns"], "pacman": ["bubblewrap", "xorg-server-xephyr", "slirp4netns"], "zypper": ["bubblewrap", "xorg-x11-server-extra", "slirp4netns"]}
-        t = next((n for n in names if tool(n)), None)
-        if not t:
-            raise Refused("err.notools", name="bubblewrap")
-        head = {"apt-get": ["install", "-y", "--no-install-recommends"], "dnf": ["install", "-y"], "pacman": ["-S", "--noconfirm", "--needed"], "zypper": ["-n", "install"]}[t]
-        code, text = run([t, *head, *names[t]], 1800, env={"DEBIAN_FRONTEND": "noninteractive"}, line=ctx.line)
-        if code and not tool("bwrap"):
-            raise Refused("err.failed", why=text[-160:])
+        parcels.put(ctx, "bx.on", "box", names.get(parcels.manager()) or names["apt-get"])
     if core.read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1" and not any("bwrap" in core.read(p) for p in Path("/etc/apparmor.d").glob("*bwrap*")) and tool("apparmor_parser"):
         f = "/etc/apparmor.d/kernice-bwrap"
         extra = next((p for p in ("/usr/share/apparmor/extra-profiles/bwrap-userns-restrict",) if os.path.isfile(p)), None)

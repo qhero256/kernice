@@ -14,7 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import core
-from core import LINUX, MAC, SYS32, WIN, WINDIR, Refused, action, needs_root, ok, ps, psj, raw, read, run, tool
+import parcels
+from core import LINUX, MAC, SYS32, WIN, WINDIR, Refused, action, needs_root, ps, psj, raw, read, run, tool
 
 MS = "https://download.microsoft.com/download/"
 VC = {"vc14": "https://aka.ms/vs/17/release/vc_redist.{}.exe", "vc12": "https://aka.ms/highdpimfc2013{}enu", "vc11": MS + "1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_{}.exe",
@@ -285,22 +286,16 @@ def _install_so(ctx, name, bits):
     m = re.fullmatch(r"([\w+.-]+?)\.so(?:\.([\d.]+))?", name)
     if not m:
         raise Refused("err.unknown")
-    quiet = {"DEBIAN_FRONTEND": "noninteractive"}
     if tool("apt-get"):
         base, ver = m[1].lower().replace("_", "-"), m[2] or ""
         tries = [f"{base}{'-' if base[-1].isdigit() and ver else ''}{ver}", f"{base}-{ver}", f"{base}{ver}t64", f"{base}{ver.split('.')[0]}", base]
         arch = ":i386" if bits == 32 and os.uname().machine == "x86_64" else ""
         for p in dict.fromkeys(t + arch for t in tries):
-            code, text = run(["apt-get", "-s", "install", "--no-install-recommends", p], 60, env=quiet)
+            code, text = run(["apt-get", "-s", "install", "--no-install-recommends", p], 60)
             if not code and "\nRemv " not in text and "Inst " in text:
-                code, text = run(["apt-get", "install", "-y", "--no-remove", "--no-install-recommends", p], 1200, env=quiet, line=ctx.line)
-                if code:
-                    raise Refused("err.failed", why=text[-160:])
-                return
+                return parcels.put(ctx, "ms.t", "repair", [p])
     elif tool("dnf") or tool("zypper"):
-        want = name + ("()(64bit)" if bits == 64 else "")
-        if ok(["dnf", "install", "-y", want] if tool("dnf") else ["zypper", "-n", "install", want], 1200):
-            return
+        return parcels.put(ctx, "ms.t", "repair", [name + ("()(64bit)" if bits == 64 else "")])
     raise Refused("err.nopack", name=name)
 
 

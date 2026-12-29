@@ -434,19 +434,6 @@ def _release():
     return {"focal": "20.04", "jammy": "22.04", "noble": "24.04", "resolute": "26.04"}.get(m[1] if m else "", "24.04")
 
 
-@undoes("packages")
-def _packages_back(d):
-    names = [p for p in d["new"] if re.fullmatch(r"[a-z0-9][\w.+:-]*", p) and _has(p)]
-    if not names:
-        return
-    out = run(["apt-get", "-s", "purge", *names], 120)[1]
-    if set(re.findall(r"^(?:Remv|Purg) (\S+)", out, re.M)) - set(names):    # something newer needs them now
-        raise OSError("dependencies")
-    code, text = run(["apt-get", "-y", "purge", *names], 1800, env={"DEBIAN_FRONTEND": "noninteractive"})
-    if code:
-        raise OSError(text[-200:])
-
-
 # --------------------------------------------------------------------------------------------------------------- what the app asks for
 def _mac(ctx):
     ctx.say("dr.look")

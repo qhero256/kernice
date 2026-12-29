@@ -16,7 +16,7 @@ from core import DONATE_URL, LANGS, LINUX, REPO, USER, VERSION, Ctx, Refused, hu
 LANG = ["en"]
 YES, JSON, LOUD = [False], [False], [False]
 SMALL = 700 << 20      # with less memory than this, a window costs too much
-ORDERS = ("open", "menu", "status", "boost", "squeeze", "clean", "games", "play", "drivers", "repair", "apps", "remove", "mode", "power", "net", "speed", "guard", "doctor", "disks", "pack", "unpack", "shred",
+ORDERS = ("open", "menu", "status", "boost", "squeeze", "clean", "games", "play", "drivers", "repair", "apps", "remove", "mode", "power", "net", "speed", "guard", "doctor", "disks", "pack", "unpack", "mend", "undelete", "shred",
           "auto", "history", "undo", "restore", "tray", "do", "lang", "uninstall", "version", "help")
 
 
@@ -401,6 +401,43 @@ def unpack(a):
     show(got) or out(got.get("to", ""))
 
 
+def mend(a):
+    got = do("mend", {"paths": here(a)})
+    if show(got):
+        return
+    for r in got["rows"]:
+        out(f"  {os.path.basename(r['path'])}: " + (t("md.at", path=r["out"]) + " · " + t("md.saved", n=r["saved"]) if r["out"] else t("md.nothing") if r["saved"] < 100 else t("md.is.ok")))
+        for x in r["notes"]:
+            out("      " + t(x["k"], **x["a"]))
+
+
+def undelete(a):
+    """kernice undelete <part> [words of the name] [--deep] [--to folder]: without a folder, it only shows what there is."""
+    import disks
+    deep, to = "--deep" in a, None
+    if "--to" in a:
+        i = a.index("--to")
+        to = here(a[i + 1:i + 2])[0]
+        a = a[:i] + a[i + 2:]
+    a = [x for x in a if x != "--deep"]
+    parts = [{"id": p["id"], "name": p["id"], "at": p["at"] or "", "size": p["size"] or 0, "disk": d["name"]} for d in disks.listing() for p in d["parts"]]
+    if not a:
+        table([(p["id"], human(p["size"]), p["at"], p["disk"]) for p in parts])
+        return out("  kernice undelete <" + t("ud.where") + "> [--deep] [--to …]")
+    got = do("undelete_look", {"part": pick(parts, a[:1])["id"], "name": " ".join(a[1:]), "deep": deep})
+    if to is None:
+        if show(got):
+            return
+        for x in got["note"]:
+            out("  ! " + t(x["k"], **x["a"]))
+        for r in got["rows"][:400]:
+            out(f"  {t('ud.whole.' + r['whole']):<18} {human(r['size']):>10}  {r['path'] + '/' if r['path'] else ''}{r['name']}")
+        more = got["more"] + max(0, len(got["rows"]) - 400)
+        return out(t("ud.more", n=more) if more else t("ud.none") if not got["rows"] else "")
+    done = do("undelete", {"scan": got["scan"], "ids": [r["id"] for r in got["rows"] if r["whole"] != "no"], "to": to}) if any(r["whole"] != "no" for r in got["rows"]) else {}
+    show(done) or out(t("ud.done", n=done["n"], to=done["to"]) if done else t("ud.none"))
+
+
 def shred(a):
     rows = here(a)
     for x in rows:
@@ -502,7 +539,7 @@ def menu(_a=()):
 
 
 RUN = {"open": window, "menu": menu, "status": status, "boost": boost, "squeeze": squeeze, "clean": clean_, "games": games_, "play": play, "drivers": drivers_, "repair": repair_, "apps": apps, "remove": remove_, "auto": auto_, "history": history, "mode": mode, "power": power, "net": net, "speed": speed, "guard": guard,
-       "doctor": doctor, "disks": disks_, "pack": pack, "unpack": unpack, "shred": shred, "tray": tray, "do": anything,
+       "doctor": doctor, "disks": disks_, "pack": pack, "unpack": unpack, "mend": mend, "undelete": undelete, "shred": shred, "tray": tray, "do": anything,
        "undo": undo, "restore": restore, "lang": lang, "uninstall": uninstall, "version": version, "help": help_, "--version": version, "-V": version, "--help": help_, "-h": help_}
 
 

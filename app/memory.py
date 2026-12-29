@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """RAM: what is used, by whom, and how to need less of it without closing anything.
 
-Linux: what the programs are not using now goes, compressed, to zram (about a third of its size) through cgroup v2's
-memory.reclaim, which starts with the coldest pages. Windows: working sets are emptied, and what was not in use goes to the memory
+Linux: what the programs are not using now goes, compressed, to zram (about a third of its size) and never to the disk. New kernels
+choose the coldest pages themselves (memory.reclaim of cgroup v2); in the rest Kernice looks for a few seconds at which parts of each
+program nobody touches. Windows: working sets are emptied, and what was not in use goes to the memory
 compression of Windows. macOS compresses by itself: only the disk cache is given back. The figures are always measured, never estimated."""
 from __future__ import annotations
 
@@ -189,8 +190,23 @@ def awake_all(uid=None):
     return n
 
 
-def page_out(pid):
-    """Linux 5.10+: asks the kernel to put aside the memory of one process (process_madvise, MADV_PAGEOUT)."""
+def _cold(pid):
+    """The parts of a program that hardly anyone has touched since its marks were wiped: [(start, end)]"""
+    out, area, used = [], None, 0
+    for a, b, what, n in re.findall(r"^(?:([0-9a-f]+)-([0-9a-f]+) .w.p |(Referenced|Anonymous): +(\d+) kB)", read(f"/proc/{pid}/smaps", 1 << 27), re.M):
+        if a:
+            area = int(a, 16), int(b, 16)
+        elif what == "Referenced":
+            used = int(n)
+        elif area:
+            if int(n) >= 128 and used <= int(n) / 4:
+                out.append(area)
+            area = None
+    return out
+
+
+def page_out(pid, areas):
+    """Linux 5.10+: asks the kernel to put aside these parts of one process (process_madvise, MADV_PAGEOUT)."""
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
 
@@ -198,32 +214,27 @@ def page_out(pid):
         _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
     fd = libc.syscall(434, pid, 0)
     if fd < 0:
-        return 0
-    total = 0
+        return
     try:
-        vecs = []
-        for row in read(f"/proc/{pid}/maps", 1 << 24).splitlines():
-            f = row.split(None, 5)
-            if "w" in f[1] and "[v" not in row:
-                a, b = (int(x, 16) for x in f[0].split("-"))
-                vecs.append(Vec(a, b - a))
-        for i in range(0, len(vecs), 512):
-            part = vecs[i:i + 512]
-            got = libc.syscall(440, fd, (Vec * len(part))(*part), ctypes.c_size_t(len(part)), 21, 0)
-            total += max(0, got)
+        for i in range(0, len(areas), 512):
+            part = [Vec(a, b - a) for a, b in areas[i:i + 512]]
+            libc.syscall(440, fd, (Vec * len(part))(*part), ctypes.c_size_t(len(part)), 21, 0)
     finally:
         os.close(fd)
-    return total
 
 
 # ------------------------------------------------------------------------------------------------------------------------- squeeze
-def _groups():
-    return [g for g in (CG / "user.slice", CG / "system.slice") if (g / "memory.reclaim").exists()]
+MACHINES = re.compile(r"qemu|kvm|virtualbox|vbox|vmware|crosvm|firecracker|cloud-hyp", re.I)      # what goes on inside them cannot be seen from here
 
 
 def _anon(group):
     m = re.search(r"^anon (\d+)", read(group / "memory.stat"), re.M)
     return int(m[1]) if m else 0
+
+
+def _room():
+    """What still fits in the compressed memory. What is put aside must never go to the disk."""
+    return sum(int(size) - int(used) for size, used in re.findall(r"^/dev/zram\d+\s+\S+\s+(\d+)\s+(\d+)", read("/proc/swaps"), re.M)) * 1024
 
 
 def _pressure():
@@ -232,43 +243,56 @@ def _pressure():
     return float(m[1]) if m else 0.0
 
 
-def squeeze_linux(ctx, depth=0.6):
-    """Puts aside up to `depth` of what the programs hold, the coldest first. It stops when the kernel says there is no more, when
-    zram is nearly full or when something starts to wait."""
-    u = usage()
-    room = (u["swap_total"] - u["swap"]) * 0.8
-    if room < 32 * MB:
-        raise Refused("err.noswap")
-    groups = _groups()
-    if not groups:   # cgroup v1 or a kernel before 5.19: program by program
-        todo = sorted((p for p in processes() if p["mem"] > 8 * MB and p["pid"] != os.getpid()), key=lambda p: -p["mem"])
-        for i, p in enumerate(todo):
-            page_out(p["pid"])
-            ctx.bar((i + 1) / len(todo))
-        return
+def _by_group(ctx, depth, enough):
+    """The kernel chooses, the coldest first. False if this kernel cannot be told to leave the files in peace (before 6.16)."""
+    groups = [g for g in (CG / "user.slice", CG / "system.slice") if (g / "memory.reclaim").exists()]
     want = {g: _anon(g) * depth for g in groups}
-    total, asked, step = sum(want.values()) or 1, 0, max(4 * MB, min(64 * MB, u["total"] // 64))
-    limit = time.time() + 90
+    total, asked, step = sum(want.values()) or 1, 0, max(4 * MB, min(64 * MB, usage()["total"] // 64))
     for g in groups:
-        left, dry = min(want[g], room), 0
-        while left > 0 and dry < 3 and time.time() < limit and not ctx.stop.is_set():
+        left, dry = want[g], 0
+        while left > 0 and dry < 3 and not enough():
             n = int(min(step, left))
-            before = _anon(g)
-            try:   # 200: from the memory of the programs, not from the files being read (6.10+); older kernels do not know the word
-                try:
-                    (g / "memory.reclaim").write_text(f"{n} swappiness=200")
-                except OSError as e:
-                    if e.errno != 22:
-                        raise
-                    (g / "memory.reclaim").write_text(str(n))
-            except OSError:
-                dry += 1
+            try:
+                (g / "memory.reclaim").write_text(f"{n} swappiness=max")
+            except OSError as e:
+                if e.errno == 22:
+                    return False
+                dry += 1        # it could not take out all of it
             left -= n
-            room -= max(0, before - _anon(g))
             asked += n
             ctx.bar(min(1, asked / total))
-            if room < 16 * MB or _pressure() > 25:
-                return
+    return bool(groups)
+
+
+def _by_program(ctx, depth, enough):
+    """Program by program, the biggest first: what nobody has touched in four seconds."""
+    todo = sorted((p for p in processes() if p["mem"] > 8 * MB and p["pid"] != os.getpid() and not MACHINES.search(p["name"] + p["path"])), key=lambda p: -p["mem"])
+    for p in todo:
+        with contextlib.suppress(OSError):
+            Path(f"/proc/{p['pid']}/clear_refs").write_text("1")
+    ctx.stop.wait(4)
+    left = sum(p["mem"] for p in todo) * depth
+    for i, p in enumerate(todo):
+        if left <= 0 or enough():
+            return
+        if areas := _cold(p["pid"]):
+            before = _room()
+            page_out(p["pid"], areas)
+            left -= max(0, before - _room())
+        ctx.bar((i + 1) / len(todo))
+
+
+def squeeze_linux(ctx, depth=0.6):
+    """Puts aside up to `depth` of what the programs hold. It stops when there is no more, when zram is nearly full or when something
+    starts to wait."""
+    if _room() < 32 * MB:
+        raise Refused("err.noswap")
+    limit = time.time() + 60
+
+    def enough():
+        return ctx.stop.is_set() or time.time() > limit or _room() < 16 * MB or _pressure() > 25
+    if not _by_group(ctx, depth, enough):
+        _by_program(ctx, depth, enough)
 
 
 def squeeze_windows(ctx):

@@ -10,6 +10,7 @@ import contextlib
 import glob
 import os
 import re
+import sys
 from pathlib import Path
 
 import machine
@@ -137,7 +138,8 @@ def vm():
         raise Refused("err.nozram")
     if not at_boot("vm", "/proc/sys/vm/swappiness", 180):
         at_boot("vm", "/proc/sys/vm/swappiness", 100)
-    for name, value in (("page-cluster", 0), ("watermark_boost_factor", 0), ("watermark_scale_factor", 125)):
+    # watermark_scale_factor stays as it is: 125, as others advise, takes 3.7 % of the RAM from the programs (550 MB of 16 GB, measured)
+    for name, value in (("page-cluster", 0), ("watermark_boost_factor", 0)):
         at_boot("vm", f"/proc/sys/vm/{name}", value)
     if read("/sys/module/zswap/parameters/enabled") == "Y":   # compressing twice is of no use
         at_boot("vm", "/sys/module/zswap/parameters/enabled", "N")
@@ -312,7 +314,10 @@ def compress():
     """The memory compression of Windows, if someone turned it off."""
     now = (psj("Get-MMAgent | Select-Object MemoryCompression,PageCombining") or [{}])[0]
     for name, flag in (("MemoryCompression", "-MemoryCompression"), ("PageCombining", "-PageCombining")):
-        if now.get(name) is False and psj(f"Enable-MMAgent {flag} -ErrorAction Stop; 1"):
+        if now.get(name) is not False:
+            continue
+        win.set_service("compress", "SysMain", 2)      # who does it: Windows would turn it on by itself, and nobody would turn it off again
+        if psj(f"Enable-MMAgent {flag} -ErrorAction Stop; 1"):
             journal().add("compress", "cmd", {"at": name, "back": ["powershell", "-NoProfile", "-Command", f"Disable-MMAgent {flag}"]})
 
 
@@ -350,8 +355,10 @@ def sharing():
 
 @tweak("widgets", "windows", level=2)
 def widgets():
-    win.set_reg("widgets", r"HKLM\SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 0)
-    win.set_reg("widgets", r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds", "EnableFeeds", 0)
+    if sys.getwindowsversion().build >= 22000:
+        win.set_reg("widgets", r"HKLM\SOFTWARE\Policies\Microsoft\Dsh", "AllowNewsAndInterests", 0)
+    else:       # the one of Windows 10; Windows 11 guards it and does not let anybody write it
+        win.set_reg("widgets", r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Windows Feeds", "EnableFeeds", 0)
 
 
 @tweak("ai", "windows", level=2)
@@ -471,6 +478,8 @@ def _apply(side, ctx, args):
                 journal().add(i, "none", {"at": i})
         except Refused as e:
             out["failed"].append({"id": i, "key": e.key})
+        except PermissionError:
+            out["failed"].append({"id": i, "key": "err.guarded"})
         except Exception as e:   # one that fails is put back, and the rest go on
             out["failed"].append({"id": i, "why": f"{type(e).__name__}: {e}"[:200]})
         if out["failed"] and out["failed"][-1]["id"] == i:

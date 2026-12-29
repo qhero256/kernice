@@ -74,7 +74,7 @@ elif MAC:
     INSTALLED, STATE, USER = Path("/Library/Application Support/Kernice/program"), Path("/Library/Application Support/Kernice/state"), HOME / "Library/Application Support/Kernice"
 else:
     HOME = Path.home()
-    INSTALLED, STATE = Path("/opt/kernice"), Path("/var/lib/kernice")
+    INSTALLED, STATE = Path(os.path.realpath("/opt/kernice")), Path("/var/lib/kernice")      # in some Linux /opt is a link
     USER = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "kernice"
 if os.environ.get("KERNICE_STATE") and ROOT_DIR != INSTALLED:   # the tests, never an installed Kernice
     STATE = Path(os.environ["KERNICE_STATE"])
@@ -126,9 +126,12 @@ def run(cmd, timeout=60, inp=None, env=None, enc=None, line=None):
     if not line:
         try:
             return (p.communicate(inp, timeout)[0] or "", p.returncode)[::-1]
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as e:
             p.kill()
-            return 124, p.communicate()[0] or ""
+            try:
+                return 124, p.communicate(timeout=3)[0] or ""
+            except subprocess.TimeoutExpired:      # something it started is still alive and keeps the line open: nobody waits for it
+                return 124, e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else e.stdout or ""
     out, clock = [], threading.Timer(timeout, p.kill)
     clock.start()
     try:
@@ -397,7 +400,8 @@ def set_file(key, path, text, group="boost", mode=0o644):
     if old == text:
         return
     now = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
-    if not journal().add(key, "file", {"at": str(path), "old": old, "new": now}, group):
+    made = next((str(d) for d in reversed(path.parents) if not d.exists()), None)       # the first folder that has to be made for it
+    if not journal().add(key, "file", {"at": str(path), "old": old, "new": now, **({"made": made} if made else {})}, group):
         for r in journal().all():       # written before: what was there at first stays, and what there is now is this
             if r["kind"] == "file" and r["group"] == group and r["data"]["at"] == str(path):
                 journal().change(r["id"], {**r["data"], "new": now})
@@ -412,8 +416,17 @@ def _file(d):
     if d["old"] is None:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(d["at"])
+        no_folders(Path(d["at"]).parent, d.get("made"))
     else:
         put_raw(d["at"], d["old"])
+
+
+def no_folders(path, made):
+    """Takes out the folders that were made for something of Kernice, from the last one up to `made`, as long as they are empty."""
+    with contextlib.suppress(OSError):
+        while made and (path == Path(made) or Path(made) in path.parents):
+            path.rmdir()
+            path = path.parent
 
 
 def set_sys(key, path, value, group="boost"):
@@ -488,8 +501,8 @@ ACTIONS_IN = {name: module for module, names in {
     "shield": "guard_decoys guard_fix guard_look guard_scan guard_stop", "shred": "shred shred_free shred_look", "startup": "startup startup_add", "stuck": "stuck_go stuck_look", "tweaks": "boost unboost",
     "undelete": "undelete undelete_look", "wall": "wall"}.items() for name in names.split()}
 UNDO_IN = {kind: module for module, kinds in {
-    "battery": "battery", "debloat": "appx", "devices": "device", "disks": "chkdsk", "drivers": "driver packages", "hands": "hands", "modes": "nightshift ramp", "net": "dns nmset", "offline": "offline", "orphans": "conffiles", "pack": "smaller", "remove": "quarantine",
-    "shield": "asleep mp", "stuck": "stuck", "tweaks": "boot none unit zram", "wall": "wall", "win": "reg service"}.items() for kind in kinds.split()}
+    "battery": "battery", "debloat": "appx", "devices": "device", "disks": "chkdsk", "drivers": "driver", "hands": "hands", "modes": "nightshift ramp", "net": "dns nmset", "offline": "offline", "orphans": "conffiles", "pack": "smaller", "parcels": "packages", "remove": "quarantine",
+    "shield": "asleep mp ufw", "stuck": "stuck", "tweaks": "boot none unit zram", "wall": "wall", "win": "reg service"}.items() for kind in kinds.split()}
 
 
 def door(name):
@@ -551,8 +564,8 @@ def order(action_name, args, jid):
         f = USER / "jobs" / f"{jid}.args"
         save(f, packed)
         packed = f"@{hashlib.sha256(packed.encode()).hexdigest()}{f}"
-    helper = ROOT_DIR / "kernice-root"
-    head = [str(helper)] if LINUX and ROOT_DIR == INSTALLED and helper.is_file() else [sys.executable, "-I", "-B", str(APP / "kernice.py"), "root"]
+    helper = "/opt/kernice/kernice-root"          # as the policy of the system names it
+    head = [helper] if LINUX and ROOT_DIR == INSTALLED and os.path.isfile(helper) else [sys.executable, "-I", "-B", str(APP / "kernice.py"), "root"]
     return [*head, jid, str(0 if WIN else os.getuid()), action_name, packed]
 
 

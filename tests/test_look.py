@@ -149,7 +149,7 @@ class Everything(unittest.TestCase):
     def test_files(self):
         f = TMP / "some.txt"
         f.write_text("hello " * 5000, encoding="utf-8")
-        for name in ("pack_look", "shred_look", "stuck_look"):
+        for name in ("pack_look", "shred_look", "stuck_look", "mend_look"):
             with self.subTest(name):
                 self.check(name, ME.do(name, paths=[str(f)]), 0)
         self.check("box_look", ME.do("box_look", path=str(f)), 0)

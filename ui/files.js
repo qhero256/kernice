@@ -30,7 +30,7 @@ PAGES.undelete = (main) => {
       const [to] = await pickPath("folder");
       if (!to) return;
       const r = await job("undelete", { scan: d.scan, ids: [...chosen], to }, { slow: true });
-      out.prepend(note(t("ud.done", { n: r.saved, to: r.to || to }), r.saved ? "good" : "bad"), failures(r.failed, (f) => f.name) || "");
+      out.prepend(...[note(t("ud.done", { n: r.n, to: r.to }), "good"), r.hurt ? note(t("ud.hurt", { n: r.hurt }), "warn") : null, r.failed.length ? note(t("ud.failed", { names: r.failed }), "bad") : null].filter(Boolean));
       out.scrollIntoView({ block: "start" });
     };
     draw();
@@ -59,7 +59,7 @@ PAGES.mend = (main) => {
       place.replaceChildren(card(h("h2", { text: t("md.result") }), rows(r.rows.map((x) => line(last(x.path), [x.out ? t("md.at", { path: x.out }) : t("md.nothing"), ...(x.notes || []).map(why)], x.out ? tag(t("md.saved", { n: x.saved }), x.saved >= 95 ? "good" : x.saved >= 40 ? "warn" : "bad") : tag(t("md.is.hopeless"), "bad"))))),
         r.rows.some((x) => x.out) ? note(t("md.check")) : "");
     };
-    return [card(rows(d.rows.map((r) => line(r.name, r.what.map(why), tag(t(`md.is.${r.state}`), HEALED[r.state]))))),
+    return [d.more ? note(t("md.many", { n: d.more }), "warn") : null, card(rows(d.rows.map((r) => line(r.name, r.what.map(why), tag(t(`md.is.${r.state}`), HEALED[r.state]))))),
       can.length ? h("div", { class: "go" }, btn(t("md.go"), go, "main big act"), h("p", { class: "dim", text: t("md.safe") })) : null];
   });
   main.append(head("mend"), picker(t("md.how"), look), place);

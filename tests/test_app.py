@@ -25,6 +25,7 @@ import drivers  # noqa: E402
 import games  # noqa: E402
 import machine  # noqa: E402
 import memory  # noqa: E402
+import parcels  # noqa: E402
 import remove  # noqa: E402
 import repair  # noqa: E402
 import startup  # noqa: E402
@@ -103,6 +104,17 @@ class Undo(unittest.TestCase):
         self.assertFalse((TMP / "u/other").exists())
         self.assertEqual(self.j.all(), [])
 
+    def test_the_folders_made_for_a_file_go_too(self):
+        first = TMP / "u/new"
+        core.set_file("t", first / "a/one", "x")
+        core.set_file("t", first / "a/two", "x")
+        self.assertEqual(self.j.undo()[1], [])
+        self.assertEqual((first.exists(), first.parent.exists()), (False, True))
+        core.set_file("t", first / "a/one", "x")
+        put(first / "mine")
+        self.j.undo()
+        self.assertEqual([p.name for p in first.iterdir()], ["mine"])       # what somebody else put there stays, and its folder too
+
     def test_what_fails_stays_written(self):
         self.j.add("bad", "cmd", {"at": "x", "back": [sys.executable, "-c", "raise SystemExit(3)"]})
         self.j.add("good", "none", {"at": "y"})
@@ -138,11 +150,54 @@ class Undo(unittest.TestCase):
         self.assertEqual([p.wait() for p in all_], [0, 0, 0])
         self.assertEqual(len(self.j.all()), 75)
 
+    def test_restore_takes_the_guards_and_the_hour_too(self):
+        import power
+        import shield
+        folder = TMP / "documents"
+        folder.mkdir(exist_ok=True)
+        was, shield._folders = shield._folders, lambda: [folder]
+        self.addCleanup(setattr, shield, "_folders", was)
+        shield._decoys(QUIET, {"on": True})
+        self.assertEqual(len(list(folder.iterdir())), 1)
+        core.save(power.STATE, {"token": "1", "what": "off", "when": {"in": 5}, "awake": 0})
+        auto._restore_user(QUIET, {})
+        self.assertEqual((list(folder.iterdir()), power.STATE.exists()), ([], False))
+
     def test_restore_leaves_nothing(self):
         f = put(TMP / "r/conf", "before")
         core.set_file("t", f, "after")
         self.assertEqual(auto._restore(QUIET, {})["undone"], 1)
         self.assertEqual(f.read_text(), "before")
+
+
+@unittest.skipUnless(core.WIN, "only Windows has a registry")
+class Registry(unittest.TestCase):
+    TOP = r"HKCU\Software\KerniceTest"
+
+    def setUp(self):
+        import win
+        self.win = win
+        win.drop_tree(self.TOP)
+        core.save(core.USER / "undo.json", [])
+        core.save(core.STATE / "undo.json", [])
+        self.addCleanup(win.drop_tree, self.TOP)
+
+    def test_the_folders_that_were_made_go_too(self):
+        """In any order: the last change that is undone takes out what was made to write there, and nothing else."""
+        for order in (1, -1):
+            self.win.put(self.TOP, "hers", 1, 4)
+            for name in ("one", "two"):
+                self.win.set_reg(name, self.TOP + r"\a\b", name, 1)
+            self.assertEqual(self.win.values(self.TOP + r"\a\b"), {"one": 1, "two": 1})
+            for r in core.journal().all()[::order]:
+                self.assertEqual(core.journal().undo(ids=[r["id"]])[1], [])
+            self.assertEqual((self.win.subkeys(self.TOP), self.win.values(self.TOP)), ([], {"hers": 1}))
+
+    def test_what_somebody_else_wrote_there_stays(self):
+        self.win.set_reg("one", self.TOP + r"\a\b", "one", 1)
+        self.win.put(self.TOP + r"\a", "theirs", 1, 4)
+        core.journal().undo()
+        self.assertEqual((self.win.subkeys(self.TOP + r"\a"), self.win.values(self.TOP + r"\a")), ([], {"theirs": 1}))
 
 
 class Quarantine(unittest.TestCase):
@@ -229,6 +284,83 @@ class Dump(unittest.TestCase):
         self.assertIsNone(codes.dump(b"nothing" * 2000))
         for cut in range(0, len(d), 997):
             codes.dump(bytes(d[:cut]))      # cut anywhere, it does not break
+
+
+class Modules(unittest.TestCase):
+    def test_each_one_loads_alone(self):
+        """One that asks for something of another system does not even start, and the rest hides it."""
+        names = sorted(f.stem for f in (ROOT / "app").glob("*.py") if f.stem != "window" and (f.stem != "win" or core.WIN))        # window.py is a program by itself
+        code = "import sys; sys.path.insert(0, sys.argv[1]); __import__(sys.argv[2])"
+        for i in range(0, len(names), 8):
+            some = {n: subprocess.Popen([sys.executable, "-B", "-c", code, str(ROOT / "app"), n], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                    for n in names[i:i + 8]}
+            for n, p in some.items():
+                text = p.communicate()[1]
+                self.assertEqual((n, p.returncode), (n, 0), text[-600:])
+
+
+class Parcels(unittest.TestCase):
+    """What came with a package goes with it, but not what somebody else needs now."""
+
+    def setUp(self):
+        core.save(core.journal().path, [])
+        self.here, self.needs, self.asked = {"base", "libold"}, {"scan": {"libscan", "libold"}, "other": {"libscan"}}, []
+        for name, f in (("run", self.run_), ("tool", lambda n: n == "apt-get")):
+            self.addCleanup(setattr, parcels, name, getattr(parcels, name))
+            setattr(parcels, name, f)
+
+    def run_(self, cmd, *_a, **_k):
+        if cmd[0] == "dpkg":
+            return 0, "amd64\n"
+        if cmd[0] == "dpkg-query":
+            return 0, "".join(f"ii  {n} {'i386' if n == 'far' else 'amd64'}\n" for n in sorted(self.here)) + "rc  gone amd64\n"
+        names = [n for n in cmd[1:] if n in ("scan", "other", "libscan", "libold", "base", "broken")]
+        self.asked.append((cmd[-1], "-s" in cmd))
+        if "install" in cmd:
+            new = {x for n in names for x in (n, *self.needs.get(n, ()))} - self.here
+            self.here |= new | {"kernel-of-another"}        # the updates of the system were at it too
+            return int("broken" in names), "".join(f"Setting up {n} (1.0) ...\n" for n in new)
+        if "purge" in cmd:
+            gone = set(names) | {n for n in self.here if self.needs.get(n, set()) & set(names)}
+            if "-s" not in cmd:
+                self.here -= gone
+            return 0, "".join(f"Purg {n} [1.0]\n" for n in gone)
+        return 0, ""
+
+    def test_all_of_it_goes(self):
+        parcels.put(QUIET, "k", "g", ["scan"])
+        self.assertEqual(core.journal().all()[0]["data"], {"at": "scan", "new": ["libscan", "scan"]})
+        self.assertEqual(core.journal().undo("g"), (["k"], []))
+        self.assertEqual(self.here, {"base", "libold", "kernel-of-another"})
+
+    def test_what_others_need_stays(self):
+        parcels.put(QUIET, "k", "g", ["scan"])
+        self.here.add("other")
+        self.assertEqual(core.journal().undo("g"), (["k"], []))
+        self.assertEqual(self.here, {"base", "libold", "libscan", "other", "kernel-of-another"})
+
+    def test_what_goes_wrong_leaves_nothing(self):
+        with self.assertRaises(core.Refused):
+            parcels.put(QUIET, "k", "g", ["broken"])
+        self.assertEqual((core.journal().all(), "broken" in self.here), ([], False))
+
+
+@unittest.skipUnless(core.LINUX, "Linux only")
+class Cold(unittest.TestCase):
+    def test_only_what_nobody_touches(self):
+        import mmap
+        cold, hot = (mmap.mmap(-1, 32 << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=prot) for prot in (mmap.PROT_READ | mmap.PROT_WRITE, mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC))
+        for m in cold, hot:       # with different rights they are two areas, and not one
+            m.write(b"k" * (32 << 20))
+        try:
+            Path("/proc/self/clear_refs").write_text("1")
+        except OSError:
+            self.skipTest("this kernel does not say what is touched")
+        hot.seek(0)
+        hot.write(b"h" * (32 << 20))
+        big = [round((b - a) / (1 << 20)) for a, b in memory._cold(os.getpid())]
+        self.assertTrue(any(32 <= n < 60 for n in big), big)
+        self.assertLess(sum(big), 62)
 
 
 class Rules(unittest.TestCase):

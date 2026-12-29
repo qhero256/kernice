@@ -15,7 +15,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from core import HOME, LINUX, MAC, USER, WIN, WINDIR, Refused, action, checks, is_admin, journal, load, needs_root, ok, ps, psj, read, run, save, set_file, tool, undoes, who
+import parcels
+from core import HOME, LINUX, MAC, USER, WIN, WINDIR, Refused, action, checks, is_admin, journal, load, needs_root, ok, ps, psj, put_raw, raw, read, run, save, set_file, tool, undoes, who
 
 if WIN:
     import win
@@ -306,7 +307,7 @@ def look(ctx, _args):
         e, own, h, d = pool.submit(engine), pool.submit(_windows_checks if WIN else _mac_checks if MAC else _linux_checks), pool.submit(hunt), pool.submit(doors)
         got = e.result()
         rows = [row("engine", "good" if got["on"] and got["fresh"] else "warn" if LINUX else "bad", WIN and got["can"] and not got["fresh"], name=got["name"] or "—", days=got["days"] if got["days"] is not None else 0)] if got["name"] or not LINUX \
-            else [row("noengine", "info", bool(_installer()))]
+            else [row("noengine", "info", LINUX and bool(parcels.manager()))]
         ctx.bar(.4)
         rows += own.result()
         ctx.bar(.6)
@@ -328,9 +329,7 @@ def look(ctx, _args):
     return {"rows": rows, "odd": found, "doors": open_, "engine": got, "level": "bad" if left else "warn" if any(r["level"] == "warn" for r in rows) or found else "good"}
 
 
-def _installer():
-    return next((c for t, c in (("apt-get", ["apt-get", "install", "-y", "--no-install-recommends", "clamav", "clamav-freshclam"]), ("dnf", ["dnf", "install", "-y", "clamav", "clamav-update"]), ("pacman", ["pacman", "-S", "--noconfirm", "clamav"]),
-                                 ("zypper", ["zypper", "-n", "install", "clamav"])) if LINUX and tool(t)), None)
+ENGINE = {"apt-get": ["clamav", "clamav-freshclam"], "dnf": ["clamav", "clamav-update"], "pacman": ["clamav"], "zypper": ["clamav"]}
 
 
 # ------------------------------------------------------------------------------------------------------------------------- fixing
@@ -339,6 +338,51 @@ def _mp(d):
     name = {"ransom": "EnableControlledFolderAccess", "junk": "PUAProtection"}[d["at"]]
     if ps(f"Set-MpPreference -{name} $env:K_V -ErrorAction Stop; if(!$?){{exit 1}}", 60, K_V=str(int(d["old"] or 0)))[0]:
         raise OSError(name)
+
+
+RULES = [Path("/etc/ufw", n) for n in ("user.rules", "user6.rules")]
+
+
+def _knobs():
+    """What ufw changes in the kernel when it starts, and does not put back when it stops: {file: (now, what ufw wants)}"""
+    rows = re.findall(r"^\s*(net/[\w./-]+)\s*=\s*(\S+)", read("/etc/ufw/sysctl.conf"), re.M)
+    return {f"/proc/sys/{n}": (read(f"/proc/sys/{n}"), want) for n, want in rows if ".." not in n and read(f"/proc/sys/{n}")}
+
+
+def _ufw_on(key):
+    if "Status: active" in run(["ufw", "status"], 30)[1]:
+        return
+    d = {"at": "ufw", "rules": {str(f): raw(f) for f in RULES if f.is_file()}, "sys": {f: now for f, (now, want) in _knobs().items() if now != want}}
+    rid = journal().add(key, "ufw", d, "shield")
+    if any(ok(["systemctl", "is-active", "-q", s], 5) for s in ("ssh", "sshd")):
+        run(["ufw", "allow", "OpenSSH"], 30)        # whoever comes in from afar is not left outside
+    code, text = run(["ufw", "--force", "enable"], 60)
+    if code:
+        journal().undo(ids=[rid] if rid else [])
+        raise Refused("err.failed", why=text[-160:])
+    if rid:
+        journal().change(rid, {**d, "new": {str(f): _print(f) for f in RULES if f.is_file()}})
+
+
+@undoes("ufw")
+def _ufw_off(d):
+    code, text = run(["ufw", "disable"], 60)
+    if code and tool("ufw"):
+        raise OSError(text[-160:])
+    for f, old in d["rules"].items():
+        if _print(f) == d.get("new", {}).get(f):        # if somebody has written rules since, theirs stay
+            put_raw(f, old)
+    for f, old in d["sys"].items():
+        if f in (now := _knobs()) and now[f][0] == now[f][1]:
+            Path(f).write_text(old)
+    for t in ("iptables", "ip6tables"):         # what it leaves behind: its chains, empty, and the way to them
+        rows = [r.split() for r in run([t, "-S"], 30)[1].splitlines()]
+        for r in rows:
+            if len(r) == 4 and r[0] == "-A" and r[3].startswith("ufw") and not r[1].startswith("ufw"):
+                run([t, "-D", *r[1:]], 10)
+        mine = [r[1] for r in rows if r[0] == "-N" and r[1].startswith("ufw")]
+        for _ in range(3):
+            mine = [c for c in mine if run([t, "-X", c], 10)[0]]
 
 
 @action("guard_fix", "root")
@@ -359,13 +403,12 @@ def _fix_root(ctx, args):
             journal().add(key("firewall"), "cmd", {"at": "alf", "back": [f, "--setglobalstate", "off"]}, "shield")
             run([f, "--setglobalstate", "on"], 30)
         elif tool("ufw"):
-            if any(ok(["systemctl", "is-active", "-q", s], 5) for s in ("ssh", "sshd")):
-                run(["ufw", "allow", "OpenSSH"], 30)        # whoever comes in from afar is not left outside
-            journal().add(key("firewall"), "cmd", {"at": "ufw", "back": ["ufw", "disable"]}, "shield")
-            run(["ufw", "--force", "enable"], 60)
+            _ufw_on(key("firewall"))
         else:
             journal().add(key("firewall"), "cmd", {"at": "firewalld", "back": ["systemctl", "disable", "--now", "firewalld"]}, "shield")
-            run(["systemctl", "enable", "--now", "firewalld"], 60)
+            if run(["systemctl", "enable", "--now", "firewalld"], 60)[0]:
+                journal().undo("shield", key("firewall"))
+                raise Refused("err.failed", why="firewalld")
         done.append("firewall")
     if WIN:
         if "ask" in ids:
@@ -388,7 +431,9 @@ def _fix_root(ctx, args):
             win.set_reg(key("desk"), r"HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server", "fDenyTSConnections", 1, group="shield")
             done.append("desk")
         if "guest" in ids:
-            ps("Get-LocalUser | Where-Object { $_.SID.Value -like '*-501' } | Disable-LocalUser", 30)
+            for u in psj("Get-LocalUser | Where-Object { $_.Enabled -and $_.SID.Value -like '*-501' } | Select-Object Name", 30):
+                journal().add(key("guest"), "cmd", {"at": "guest", "back": ["net", "user", u["Name"], "/active:yes"]}, "shield")
+                run(["net", "user", u["Name"], "/active:no"], 30)
             done.append("guest")
     if "hosts" in ids and hijacked():
         bad = set(hijacked())
@@ -407,15 +452,10 @@ def _fix_root(ctx, args):
             journal().add(key("updates"), "cmd", {"at": n, "back": ["defaults", "write", f, n, "-bool", "false"]}, "shield")
             run(["defaults", "write", f, n, "-bool", "true"], 20)
         done.append("updates")
-    if "noengine" in ids and _installer():
+    if LINUX and "noengine" in ids and parcels.manager():
         ctx.say("sh.installing")
-        env = {"DEBIAN_FRONTEND": "noninteractive"}
-        if tool("apt-get"):
-            run(["apt-get", "update"], 600, env=env, line=ctx.line)
-        code, text = run(_installer(), 1800, env=env, line=ctx.line)
-        if code:
-            raise Refused("err.failed", why=text[-160:])
-        for s in ("clamav-daemon", "clamd@scan"):       # only to look when it is asked for: always in memory it takes more than a giga
+        parcels.put(ctx, key("noengine"), "shield", ENGINE[parcels.manager()])
+        for s in ("clamav-daemon", "clamd@scan", "clamav-freshclam"):       # only when it is asked for: always in memory it takes more than a giga
             run(["systemctl", "disable", "--now", s], 30)
         run(["freshclam"], 900, line=ctx.line)
         done.append("noengine")
@@ -493,7 +533,8 @@ def _decoys(_ctx, args):
                 if WIN:
                     run(["attrib", "-h", f], 10)
                 os.unlink(f)
-    save(USER / "decoys.json", {})
+    with contextlib.suppress(OSError):
+        (USER / "decoys.json").unlink()
     _watched(())
     return {"on": False}
 

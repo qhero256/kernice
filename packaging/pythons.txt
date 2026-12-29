@@ -1,0 +1,6 @@
+# The Python that Kernice carries where the system does not bring one, with the sum of each file. python.org and astral-sh/python-build-standalone.
+9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38 https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip
+4afd37bc88ed1391209a4c58deb902cd0741a476692412b23d340aff6e9285e7 https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-win32.zip
+7b58787a047b400edbfcb539aa3cdb4e2ed77bf0f22cae42b7c01cedd7dd6614 https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-arm64.zip
+d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8 https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz
+f42a1c210e73a27dcbecb5bafc0ef6733b5d9f2606c73fc714ecef3e3428cfc0 https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-apple-darwin-install_only_stripped.tar.gz
