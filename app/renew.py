@@ -164,10 +164,10 @@ def _open_iso(path):
     image = next((p for p in (Path(f"{letter}:\\sources\\install.{x}") for x in ("wim", "esd")) if p.is_file()), None) if letter.isalpha() else None
     if not image or not Path(f"{letter}:\\setup.exe").is_file():
         raise Refused("err.notwindows")
-    rows = psj("Get-WindowsImage -ImagePath $env:K_P | ForEach-Object { $x=Get-WindowsImage -ImagePath $env:K_P -Index $_.ImageIndex; [pscustomobject]@{E=$x.EditionId; A=[int]$x.Architecture; V=[string]$x.Version; L=@($x.Languages)} }", 600, K_P=str(image))
+    rows = psj("Get-WindowsImage -ImagePath $env:K_P | ForEach-Object { $x=Get-WindowsImage -ImagePath $env:K_P -Index $_.ImageIndex; [pscustomobject]@{E=$x.EditionId; A=[string]$x.Architecture; V=[string]$x.Version; L=@($x.Languages)} }", 600, K_P=str(image))
     if not rows:
         raise Refused("err.notwindows")
-    return letter, {"arch": {0: "x86", 9: "x64", 12: "arm64"}.get(rows[0]["A"], "?"), "langs": [re.sub(r"\s*\(.*", "", x) for x in rows[0]["L"]], "editions": [r["E"] for r in rows], "build": int(rows[0]["V"].split(".")[2])}
+    return letter, {"arch": {"0": "x86", "9": "x64", "12": "arm64"}.get(rows[0]["A"], rows[0]["A"].lower()), "langs": [re.sub(r"\s*\(.*", "", x) for x in rows[0]["L"]], "editions": [r["E"] for r in rows], "build": int(rows[0]["V"].split(".")[2])}
 
 
 def _signed(path):

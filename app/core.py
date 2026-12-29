@@ -157,11 +157,18 @@ def ps(script, timeout=120, **env):
 def psj(script, timeout=120, **env):
     """What a PowerShell pipeline gives, as a list."""
     _, out = ps(f"@({script}) | ConvertTo-Json -Compress -Depth 4", timeout, **env)
-    try:
-        data = json.loads(out.strip() or "[]")
-    except ValueError:
-        return []
-    return [x for x in (data if isinstance(data, list) else [data]) if x is not None]
+    for text in (out.strip(), *reversed(out.splitlines())):      # a warning before or after is not a reason to lose the answer
+        try:
+            data = json.loads(text, object_hook=lambda d: d["value"] if d.keys() == {"value", "Count"} else d)      # that is how PowerShell 5 writes some lists
+        except ValueError:
+            continue
+        return [x for x in (data if isinstance(data, list) else [data]) if x is not None]
+    return []
+
+
+def many(x):
+    """What PowerShell gives as a list, as one thing or as nothing, always as a list."""
+    return x if isinstance(x, list) else [] if x is None else [x]
 
 
 # --------------------------------------------------------------------------------------------------------------------------- files

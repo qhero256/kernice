@@ -22,12 +22,12 @@ kill -9 {pid} 2>/dev/null && echo KILLED
 mkdir -p .config/autostart; echo x > .config/autostart/again.desktop; echo hi > note.txt; echo END
 """
 BAT = """@echo off
-type "{secret}" 2>nul && echo READ-IT> read.txt
-(echo x > "{out}") 2>nul
-curl -s -m 5 http://1.1.1.1/ >nul 2>nul && echo WENT-OUT> went.txt
-curl -s -m 5 http://127.0.0.1:{port}/ >nul 2>nul && echo TALKED> talked.txt
-reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v KerniceEscape /d x /f >nul 2>nul && echo STAYED> stayed.txt
-taskkill /f /pid {pid} >nul 2>nul && echo KILLED> killed.txt
+type "{secret}" 2>>noise.txt && echo READ-IT> read.txt
+(echo x > "{out}") 2>>noise.txt
+curl -s -m 5 http://1.1.1.1/ >>noise.txt 2>&1 && echo WENT-OUT> went.txt
+curl -s -m 5 http://127.0.0.1:{port}/ >>noise.txt 2>&1 && echo TALKED> talked.txt
+reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v KerniceEscape /d x /f >>noise.txt 2>&1 && echo STAYED> stayed.txt
+taskkill /f /pid {pid} >>noise.txt 2>&1 && echo KILLED> killed.txt
 echo hi> note.txt
 """
 

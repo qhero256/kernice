@@ -89,7 +89,8 @@ def touch(host, port, timeout=1.5):
 def ping(host, times=3, wait=1):
     """The same, for what has no door open (a router): (ms, lost of every 100)."""
     if WIN:
-        out = run(["ping", "-n", str(times), "-w", str(wait * 1000), host], times * wait + 5)[1]
+        with ThreadPoolExecutor(times) as pool:      # one after another, Windows takes almost two seconds for each one that is lost
+            out = "\n".join(pool.map(lambda _: run(["ping", "-n", "1", "-w", str(wait * 1000), host], wait + 5)[1], range(times)))
     else:
         out = run(["ping", "-c", str(times), "-i", "0.25", "-W" if LINUX else "-t", str(wait if LINUX else times + 1), host], times * wait + 5)[1]
     got = [float(x.replace(",", ".")) for x in re.findall(r"[=<]\s?(\d+(?:[.,]\d+)?)\s?ms", out)[:times]]
@@ -181,10 +182,10 @@ def check(ctx, _args):
         s = signal()
         if s is not None:
             put("nt.signal", s >= 40, n=s)
-    ms, lost = ping(at["gate"], 4) if at.get("gate") else (None, 0)
+    with ThreadPoolExecutor(2) as pool:      # the router and the world, at once: a few bytes do not get in each other's way
+        near, far = pool.submit(ping, at["gate"], 4) if at.get("gate") else None, pool.submit(pulse, 6)
+        (ms, lost), out = near.result() if near else (None, 0), far.result()
     ms = ms if ms is not None else next((x for x in (touch(at["gate"], p, 0.8) for p in (80, 443, 53)) if x is not None), None) if at.get("gate") else None
-    ctx.bar(0.4)
-    out = pulse(6)
     ctx.bar(0.6)
     if at.get("gate"):
         put("nt.router", ms is not None and ms < 60 and lost < 30 or ms is None and bool(out), ms=ms, lost=lost)      # some routers do not answer: if there is internet they are fine

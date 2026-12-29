@@ -194,6 +194,7 @@ def power(_ctx, args):
     if MAC and what in ("off", "restart") and not ok(["osascript", "-e", 'tell application "System Events" to get name'], 120):
         raise Refused("pw.allow")      # it is asked now, while there is somebody to say yes
     with lock("power"):
+        USER.mkdir(parents=True, exist_ok=True)      # an administrator's lock lives in another folder
         token, begun = str(secrets.randbelow(1 << 30) + 1), later.awake()
         go = _start([str(USER), token, what, kind, "" if kind == "closes" and value.isdigit() else str(value), *map(str, found)])
         try:

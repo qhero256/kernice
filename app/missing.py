@@ -8,7 +8,9 @@ import os
 import re
 import struct
 import tempfile
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import core
@@ -29,12 +31,28 @@ OWNERS = [(k, re.compile(rf"(?i)^(?:{v})\.dll$")) for k, v in (
     ("own", r"steam_api(64)?|binkw(32|64)|bink2w(32|64)|fmod\w*|physx\w*|unityplayer|openal32|sdl2|lib(gcc|stdc|winpthread)\w*.*|qt[56]\w+|galaxy(64)?|eossdk\S*|zlib1?|lua5\d"))]
 
 
-def owner(name):
-    """The package a piece belongs to; «system» if it is of Windows itself and «own» if only the program brings it."""
-    for k, words in OWNERS:
-        if words.match(name):
-            return k
-    return "system" if WIN and list((WINDIR / "WinSxS").glob(f"*/{name}"))[:1] else "own"
+def owner(name, ours=()):
+    """The package a piece belongs to; «system» if it is of Windows itself (one of `ours`) and «own» if only the program brings it."""
+    return next((k for k, words in OWNERS if words.match(name)), "system" if name.lower() in ours else "own")
+
+
+def of_windows(names):
+    """Which of these pieces are of Windows itself: it keeps a copy of all of them. One walk for all, only through the last copy of each part,
+    and never a long one: what is not found in time is said to be of the program."""
+    names, parts, until = {n.lower() for n in names}, {}, time.monotonic() + 8
+    found = {n for n in names if any(os.path.exists(d / n) for d in (SYS32, WINDIR / "SysWOW64"))}
+    left = names - found
+    if left:
+        with os.scandir(WINDIR / "WinSxS") as every:
+            for d in every:
+                bits = d.name.rsplit("_", 4)      # processor_name, who made it, version, language, number
+                if len(bits) == 5 and bits[3] == "none":
+                    parts[bits[0]] = d.path
+
+    def inside(at):
+        return {n for n in left if time.monotonic() < until and os.path.exists(os.path.join(at, n))}
+    with ThreadPoolExecutor(8) as pool:
+        return found.union(*pool.map(inside, parts.values()))
 
 
 # ------------------------------------------------------------------------------------------------------------------ what a program asks for
@@ -108,7 +126,9 @@ def lacking(path):
     folder = os.path.dirname(os.path.realpath(path))
     if WIN:
         bits, names = needs(path)
-        places = [folder, SYS32 if bits == 64 or not (WINDIR / "SysWOW64").is_dir() else WINDIR / "SysWOW64", WINDIR, WINDIR / "System"]
+        with os.scandir(folder) as near:      # browsers keep theirs in a folder with the number of the version
+            under = [d.path for d in near if d.is_dir()][:200]
+        places = [folder, *under, *os.environ.get("PATH", "").split(";"), SYS32 if bits == 64 or not (WINDIR / "SysWOW64").is_dir() else WINDIR / "SysWOW64", WINDIR, WINDIR / "System"]
         old = {"vc8": "vc80", "vc9": "vc90"}
         return bits, [n for n in names if not re.match(r"(?i)(api|ext)-ms-", n) and not any(os.path.isfile(os.path.join(p, n)) for p in places)
                       and not (owner(n) in old and list((WINDIR / "WinSxS").glob(f"{'amd64' if bits == 64 else 'x86'}_microsoft.{old[owner(n)]}.*"))[:1])]
@@ -143,10 +163,10 @@ def _programs():
 
 def libraries(path=None):
     """[{id, name, pack, bits, programs, how}] — how: install | gpu | own | system"""
-    out = {}
+    out, asked, ours = {}, [], set()
 
     def put(name, bits, program):
-        pack = owner(name) if WIN else "so"
+        pack = owner(name, ours) if WIN else "so"
         r = out.setdefault((name.lower(), bits), {"id": (f"{pack}.{'x64' if bits == 64 else 'x86'}" if pack in VC else pack) if WIN else f"so:{name}:{bits}", "name": name, "pack": pack, "bits": bits, "programs": [],
                                                   "how": "install" if pack in VC or pack in ("directx", "net35", "so") else pack})
         if program and program not in r["programs"]:
@@ -156,13 +176,16 @@ def libraries(path=None):
             bits, names = lacking(exe)
         except (OSError, struct.error, ValueError):
             continue
-        for n in names:
-            put(n, bits, title)
+        asked += [(n, bits, title) for n in names]
     if WIN and not path:      # and the windows that came up saying it, which Windows writes down
         for r in psj("Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Application Popup'; StartTime=(Get-Date).AddDays(-30)} -MaxEvents 60 | ForEach-Object { [pscustomobject]@{T=($_.Properties | ForEach-Object { $_.Value }) -join '|'} }", 40):
             m, exe = re.search(r"([\w.+-]+\.dll)", r["T"], re.I), re.match(r"\s*([^|]+?\.exe)", r["T"], re.I)
             if m and not any(os.path.isfile(p / m[1]) for p in (SYS32, WINDIR / "SysWOW64")):
-                put(m[1], 32 if (WINDIR / "SysWOW64").is_dir() and exe and "(x86)" in exe[1] else 64, os.path.basename(exe[1]) if exe else "")
+                asked.append((m[1], 32 if (WINDIR / "SysWOW64").is_dir() and exe and "(x86)" in exe[1] else 64, os.path.basename(exe[1]) if exe else ""))
+    if WIN:
+        ours = of_windows([n for n, *_ in asked if owner(n) == "own"])
+    for row in asked:
+        put(*row)
     return list(out.values())
 
 

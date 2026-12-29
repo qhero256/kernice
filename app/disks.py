@@ -18,7 +18,7 @@ import shutil
 import time
 from pathlib import Path
 
-from core import HOME, LINUX, MAC, STATE, WIN, Refused, action, journal, load, needs_root, ok, ps, psj, read, run, save, tool, undoes
+from core import HOME, LINUX, MAC, STATE, WIN, Refused, action, journal, load, many, needs_root, ok, ps, psj, read, run, save, tool, undoes
 
 if WIN:
     import ctypes
@@ -33,6 +33,7 @@ CELLS = 240          # squares in the map of the surface
 # -------------------------------------------------------------------------------------------------------------------- what there is
 def judge(d):
     """The state of a disk from what it says of itself, with the reasons: never a colour without a why."""
+    d = {"said": False, "failing": False, "sectors": 0, **d}
     why = []
 
     def put(level, key, **a):
@@ -114,15 +115,13 @@ def _linux_disks():
 
 WIN_DISKS = """$parts=Get-Partition; Get-PhysicalDisk | ForEach-Object { $d=$_; $r=$d | Get-StorageReliabilityCounter
 $v=@($parts | Where-Object { "$($_.DiskNumber)" -eq $d.DeviceId -and $_.DriveLetter } | ForEach-Object { $x=Get-Volume -Partition $_; [pscustomobject]@{L="$($_.DriveLetter)";Label=$x.FileSystemLabel;Fs=$x.FileSystemType;Size=$x.Size;Free=$x.SizeRemaining;Health="$($x.HealthStatus)"} })
-[pscustomobject]@{Id=$d.DeviceId;Name=$d.FriendlyName;Size=$d.Size;Kind=[int]$d.MediaType;Bus="$($d.BusType)";Health=[int]$d.HealthStatus;Wear=$r.Wear;Heat=$r.Temperature;Hours=$r.PowerOnHours;Bad=$r.ReadErrorsUncorrected;V=$v} }"""
+[pscustomobject]@{Id=$d.DeviceId;Name=$d.FriendlyName;Size=$d.Size;Kind=$d.CimInstanceProperties['MediaType'].Value;Bus="$($d.BusType)";Health=$d.CimInstanceProperties['HealthStatus'].Value;Wear=$r.Wear;Heat=$r.Temperature;Hours=$r.PowerOnHours;Bad=$r.ReadErrorsUncorrected;V=$v} }"""
 
 
 def _windows_disks():
     out, system = [], os.environ.get("SystemDrive", "C:")[0].upper()
     for d in psj(WIN_DISKS, 90):
-        vols = d.get("V") or []
-        vols = vols if isinstance(vols, list) else [vols]
-        parts = [{"id": v["L"], "at": v["L"] + ":\\", "label": v.get("Label") or "", "fs": str(v.get("Fs") or ""), "size": int(v.get("Size") or 0), "free": int(v.get("Free") or 0), "dirty": v.get("Health") not in ("Healthy", "", None)} for v in vols]
+        parts = [{"id": v["L"], "at": v["L"] + ":\\", "label": v.get("Label") or "", "fs": str(v.get("Fs") or ""), "size": int(v.get("Size") or 0), "free": int(v.get("Free") or 0), "dirty": v.get("Health") not in ("Healthy", "", None)} for v in many(d.get("V"))]
         out.append(judge({"id": str(d["Id"]), "name": str(d["Name"] or "").strip(), "bus": d.get("Bus") or "", "size": int(d.get("Size") or 0), "ssd": d.get("Kind") == 4, "usb": d.get("Bus") == "USB", "system": any(p["id"] == system for p in parts), "parts": parts,
                           "said": d.get("Health") is not None, "failing": d.get("Health") == 2, "wear": d.get("Wear"), "temp": d.get("Heat") or None, "hours": d.get("Hours"), "media": d.get("Bad") if d.get("Kind") != 4 else None}))
     return out

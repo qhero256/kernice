@@ -192,7 +192,7 @@ def _card(p, info, free):
     n = os.open(f"/proc/{pid}/ns/net", os.O_RDONLY)
     u = fcntl.ioctl(n, 0xB701)      # NS_GET_USERNS: who owns that network
     ready, tell = os.pipe()
-    s = subprocess.Popen([tool("slirp4netns"), "--configure", "--mtu=65520", "--disable-host-loopback", "--enable-sandbox", "--ready-fd", str(tell), "--netns-type=path", f"--userns-path=/proc/self/fd/{u}", f"/proc/self/fd/{n}", "tap0"],
+    s = subprocess.Popen([tool("slirp4netns"), "--configure", "--mtu=65520", "--disable-host-loopback", "--enable-seccomp", "--ready-fd", str(tell), "--netns-type=path", f"--userns-path=/proc/self/fd/{u}", f"/proc/self/fd/{n}", "tap0"],
                          pass_fds=(n, u, tell), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     p.card = s
     for fd in (n, u, tell):
@@ -255,6 +255,7 @@ def _viewer(path):
 def _container(cmd, box, home, net):
     """Starts it with the identity of an app that has permission for nothing but its folder: not even reading yours, nor going out."""
     import ctypes
+    import msvcrt
     from ctypes import wintypes as w
 
     import win
@@ -297,9 +298,13 @@ def _container(cmd, box, home, net):
     size = ctypes.c_size_t()
     k.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, w.DWORD, w.DWORD, ctypes.POINTER(ctypes.c_size_t)]
     k.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, w.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
-    k.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
-    room = ctypes.create_string_buffer(size.value)
-    if not k.InitializeProcThreadAttributeList(room, 1, 0, ctypes.byref(size)) or not k.UpdateProcThreadAttribute(room, 0, 0x20009, ctypes.byref(caps), ctypes.sizeof(caps), None, None):
+    k.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+    room, mouth, ear = ctypes.create_string_buffer(size.value), open(box / "said.txt", "wb"), open(os.devnull, "rb")      # noqa: SIM115 — closed as soon as it has started
+    hold = (w.HANDLE * 2)(*(msvcrt.get_osfhandle(f.fileno()) for f in (mouth, ear)))      # the only two things of ours it is given
+    for h in hold:
+        os.set_handle_inheritable(h, True)
+    if (not k.InitializeProcThreadAttributeList(room, 2, 0, ctypes.byref(size)) or not k.UpdateProcThreadAttribute(room, 0, 0x20009, ctypes.byref(caps), ctypes.sizeof(caps), None, None)
+            or not k.UpdateProcThreadAttribute(room, 0, 0x20002, ctypes.byref(hold), ctypes.sizeof(hold), None, None)):
         raise Refused("err.failed", why=f"attribute {ctypes.get_last_error()}")
     e = {n: os.environ[n] for n in ("SystemRoot", "windir", "SystemDrive", "ComSpec", "PATHEXT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "CommonProgramFiles") if n in os.environ}
     e.update(PATH=f"{WINDIR}\\System32;{WINDIR};{WINDIR}\\System32\\WindowsPowerShell\\v1.0", USERPROFILE=str(home), HOMEDRIVE=home.drive, HOMEPATH=str(home)[2:], APPDATA=str(home / "AppData\\Roaming"), LOCALAPPDATA=str(home / "AppData\\Local"),
@@ -308,20 +313,24 @@ def _container(cmd, box, home, net):
         (home / n).mkdir(parents=True, exist_ok=True)
     block = ctypes.create_unicode_buffer("".join(f"{a}={b}\0" for a, b in sorted(e.items(), key=lambda x: x[0].upper())) + "\0")
     s, p = Start(), Info()
-    s.cb, s.list = ctypes.sizeof(Start), ctypes.addressof(room)
+    s.cb, s.list, s.x[7], s.std = ctypes.sizeof(Start), ctypes.addressof(room), 0x100, (w.HANDLE * 3)(hold[1], hold[0], hold[0])
     k.CreateProcessW.argtypes = [w.LPCWSTR, w.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, w.BOOL, w.DWORD, ctypes.c_void_p, w.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
-    line = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
+    line = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd) if not cmd[0].endswith("cmd.exe") else f'"{cmd[0]}" /d /s /c ""{cmd[-1]}""')      # cmd reads quotes in its own way
     k.CreateJobObjectW.restype, k.CreateJobObjectW.argtypes = w.HANDLE, [ctypes.c_void_p, w.LPCWSTR]
     k.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
     job = k.CreateJobObjectW(None, None)
     lim = Limits()
     lim.basic.flags, lim.basic.many, lim.basic.prio = 0x2000 | 0x200 | 0x8 | 0x20, 64, 0x4000      # it dies with us, with a ceiling of memory and of programs, and after everybody else
-    lim.all = max(1 << 30, int(win.mem()["total"] * 0.6))
+    lim.all = max(1 << 30, int(win.mem()[0] * 0.6))
     ui = w.DWORD(0x2 | 0x4 | 0x8 | 0x10 | 0x40 | 0x80)      # no clipboard, no settings, no screen, no turning off
     if not k.SetInformationJobObject(job, 9, ctypes.byref(lim), ctypes.sizeof(lim)) or not k.SetInformationJobObject(job, 4, ctypes.byref(ui), 4):
         raise Refused("err.failed", why=f"job {ctypes.get_last_error()}")
-    if not k.CreateProcessW(cmd[0], line, None, None, False, 0x80000 | 0x400 | 0x4 | (0x10 if os.environ.get("KERNICE_WINDOW") else 0x08000000 if cmd[0].lower().endswith("cmd.exe") else 0), block, str(home), ctypes.byref(s), ctypes.byref(p)):
-        raise Refused("err.failed", why=f"CreateProcess {ctypes.get_last_error()}")
+    good = k.CreateProcessW(cmd[0], line, None, None, True, 0x80000 | 0x400 | 0x4 | (0x08000000 if cmd[0].lower().endswith("cmd.exe") else 0), block, str(home), ctypes.byref(s), ctypes.byref(p))
+    why = ctypes.get_last_error()
+    mouth.close()
+    ear.close()
+    if not good:
+        raise Refused("err.failed", why=f"CreateProcess {why}")
     k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
     if not k.AssignProcessToJobObject(job, p.process):      # it is still stopped: without its limits it does not start
         k.TerminateProcess(w.HANDLE(p.process), 1)
@@ -377,20 +386,19 @@ def _profile(home, net):
 # ---------------------------------------------------------------------------------------------------------------------------- opening it
 def _command(path, what, inside):
     """How it is started, as seen from inside."""
-    at = str(inside / os.path.basename(path)) if not LINUX else f"/home/box/{os.path.basename(path)}"
+    name = os.path.basename(path)
+    at = str(inside / name) if not LINUX else f"/home/box/{name}"
     low = path.lower()
     if WIN:
-        s = str(core.SYS32)
+        s = str(core.SYS32)      # by its name alone: many programs look at every folder on the way, and from inside those cannot be seen
         if low.endswith(".msi"):
-            return [s + "\\msiexec.exe", "/a", at, "/qb", f"TARGETDIR={inside}\\out"]
+            return [s + "\\msiexec.exe", "/a", name, "/qb", f"TARGETDIR={inside}\\out"]
         if low.endswith((".bat", ".cmd")):
-            return [s + "\\cmd.exe", "/d", "/c", at]
+            return [s + "\\cmd.exe", "/d", "/s", "/c", name]
         if low.endswith(".ps1"):
-            return [s + "\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", at]
-        if low.endswith((".vbs", ".js", ".jse", ".vbe", ".wsf")):
-            return [s + "\\wscript.exe", at]
-        if low.endswith(".hta"):
-            return [s + "\\mshta.exe", at]
+            return [s + "\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ".\\" + name]
+        if low.endswith((".vbs", ".js", ".jse", ".vbe", ".wsf", ".hta")):      # what opens them wants to write in the settings of the person: here it cannot, and it does not even start
+            return None
         return [at] if what == "program" else None
     if what == "app":
         import plistlib

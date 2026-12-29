@@ -100,7 +100,7 @@ def _windows_events():
     return out
 
 
-DISKS = """Get-PhysicalDisk | ForEach-Object { $r=$_ | Get-StorageReliabilityCounter; [pscustomobject]@{Name=$_.FriendlyName; Health=[int]$_.HealthStatus; Wear=$r.Wear; Heat=$r.Temperature} }"""
+DISKS = """Get-PhysicalDisk | ForEach-Object { $r=$_ | Get-StorageReliabilityCounter; [pscustomobject]@{Name=$_.FriendlyName; Health=$_.CimInstanceProperties['HealthStatus'].Value; Wear=$r.Wear; Heat=$r.Temperature} }"""
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- Linux

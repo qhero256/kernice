@@ -23,7 +23,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from core import LINUX, MAC, STATE, SYS32, WIN, WINDIR, Refused, action, journal, ps, psj, read, run, tool, undoes
+from core import LINUX, MAC, STATE, SYS32, WIN, WINDIR, Refused, action, journal, many, ps, psj, read, run, tool, undoes
 
 GUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CATALOG = "https://www.catalog.update.microsoft.com/"
@@ -167,7 +167,7 @@ def _windows(ctx):
         if (o.get("Class") or "").lower() != "firmware" and o.get("Hwid"):
             offers[o["Hwid"].lower()] = o
     for d in devices:
-        ids = [str(x) for x in (d.get("Ids") or []) + (d.get("More") or []) if x]
+        ids = [str(x) for x in many(d.get("Ids")) + many(d.get("More")) if x]
         now = installed.get(d["DeviceID"]) or {}
         basic = (d.get("Service") or "").lower() in ("basicdisplay", "basicrender") and d["DeviceID"].upper().startswith("PCI")
         row = {"id": d["DeviceID"], "name": d.get("Name") or (ids[0] if ids else d["DeviceID"]), "kind": d.get("PNPClass") or "", "code": d.get("Code") or 0,

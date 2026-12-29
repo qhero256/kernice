@@ -387,7 +387,6 @@ def _api():
     from ctypes import wintypes as w
 
     class Api:
-        ctypes = ctypes
         Proc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 
         class Class(ctypes.Structure):
@@ -396,6 +395,7 @@ def _api():
         class Icon(ctypes.Structure):
             _fields_ = [("size", w.DWORD), ("hwnd", w.HWND), ("id", w.UINT), ("flags", w.UINT), ("message", w.UINT), ("icon", w.HICON), ("tip", w.WCHAR * 128), ("state", w.DWORD), ("mask", w.DWORD), ("info", w.WCHAR * 256),
                         ("version", w.UINT), ("title", w.WCHAR * 64), ("how", w.DWORD), ("guid", ctypes.c_ubyte * 16), ("balloon", w.HICON)]
+    Api.ctypes = ctypes      # out of the class: inside, the name would look for itself
     user, kernel, shell = (ctypes.WinDLL(n, use_last_error=True) for n in ("user32", "kernel32", "shell32"))
     P = ctypes.c_void_p
     for dll, name, gives, *takes in (

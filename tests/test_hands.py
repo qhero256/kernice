@@ -31,6 +31,7 @@ def rows():
     return [r for r in core.journal().all() if r["group"] == "hands"]
 
 
+@unittest.skipIf(core.WIN, "a Linux desktop")
 class Desk(unittest.TestCase):
     """A Linux desktop that is only a dictionary."""
 

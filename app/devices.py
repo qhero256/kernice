@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import core
@@ -488,10 +489,10 @@ def look(ctx, args):
     """[{id, state: ok|fix|you|none, why}] — «you» is what only the person can do: a cable, a switch, a permission."""
     ctx.say("dv.looking")
     rows, kinds = [], [k for k in args.get("ids") or KINDS if k in KINDS]
-    for n, k in enumerate(kinds):
-        ctx.bar(n / len(kinds))
-        why = faults(k)
-        rows.append({"id": k, "why": why, "state": "ok" if not why else "none" if why[0]["k"] == "dv.none" else "fix" if any(w["cure"] for w in why) else "you"})
+    with ThreadPoolExecutor(3) as pool:      # almost all the time goes in waiting for the system to answer
+        for n, (k, why) in enumerate(zip(kinds, pool.map(faults, kinds))):
+            ctx.bar((n + 1) / len(kinds))
+            rows.append({"id": k, "why": why, "state": "ok" if not why else "none" if why[0]["k"] == "dv.none" else "fix" if any(w["cure"] for w in why) else "you"})
     return {"rows": rows}
 
 
