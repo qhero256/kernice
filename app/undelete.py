@@ -656,6 +656,7 @@ class Fat:
         self.name = f"FAT{self.bits}"
         self.table = Table(disk, keep * sector, self.bits, self.total)
         self.root, self.others = u32(boot, 44) if self.bits == 32 else 0, []
+        self.missed = {}                                        # the files that are in none of the places where they could be, and why
 
     def used(self, at, n):
         a, b = (at - self.base) // self.unit, (at + n - 1 - self.base) // self.unit + 1
@@ -782,6 +783,13 @@ class Fat:
             if good:
                 runs, whole = self.guess(good, size)
                 found.append(_file(name, folder, size, when, runs, False, **({} if whole else {"jump": True})))
+            elif tries:
+                self.missed[name, size, c] = self.why([x for x in tries if 2 <= x < self.total + 2])
+
+    def why(self, tries):
+        """Why there is nothing left of a file: the disk emptied it, or another one wrote on it."""
+        blank = not any(self.table.used(c, 1) or self.disk.at(self.base + c * self.unit, 512).strip(b"\0") for c in tries)
+        return "ud.empty" if blank else "ud.over"
 
     def lost(self, total, e):
         """The first letter of a short name, that is erased, from the sum its long name keeps."""
@@ -2320,6 +2328,8 @@ def search(disk, want, deep, ctx):
         files += loose
         if not fs:
             note("ud.alive")
+    missed = list(getattr(fs, "missed", {}).values())
+    over, empty = over + missed.count("ud.over"), empty + missed.count("ud.empty")
     if over:
         note("ud.over", n=over)
     if empty:

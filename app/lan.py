@@ -230,9 +230,10 @@ def _reverse(ip):
 
 def _backs(ips, wait=6):
     """The name that the router has for each one. Windows takes seconds for each one without a name: whoever is late is left without it."""
-    out, todo, end = {}, list(ips)[::-1], time.monotonic() + wait
+    out, todo, go, end = {}, list(ips)[::-1], threading.Event(), 0
 
     def some():
+        go.wait()
         while time.monotonic() < end:
             try:
                 ip = todo.pop()
@@ -242,6 +243,8 @@ def _backs(ips, wait=6):
     crew = [threading.Thread(target=some, daemon=True) for _ in range(min(16, len(todo)))]
     for t in crew:
         t.start()
+    end = time.monotonic() + wait       # from here: in a very busy PC they take more than a second to begin
+    go.set()
     for t in crew:
         t.join(max(0, end - time.monotonic()))
     return dict(out)

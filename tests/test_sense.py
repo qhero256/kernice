@@ -7,6 +7,7 @@ import re
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -384,10 +385,22 @@ class Around(unittest.TestCase):
     def test_a_name_that_never_comes_does_not_stop_the_rest(self):
         with mock.patch.object(lan, "_reverse", lambda ip: time.sleep(20) if ip.endswith(".9") else "pc" + ip[-1]):
             start = time.monotonic()
-            got = lan._backs([f"192.168.1.{i}" for i in range(1, 10)], 2)       # not less: the PCs of the cloud stand still for half a second
-        self.assertLess(time.monotonic() - start, 15)
+            got = lan._backs([f"192.168.1.{i}" for i in range(1, 10)], 5)
+        self.assertLess(time.monotonic() - start, 18)
         self.assertEqual(got, {f"192.168.1.{i}": f"pc{i}" for i in range(1, 9)})
         self.assertEqual(lan._backs([]), {})
+
+    def test_threads_that_take_long_to_begin_do_not_eat_the_wait(self):
+        """In a very busy PC (measured in Windows) they take more than a second. The clock is not the real one: here nothing depends on how fast the PC is."""
+        now = [0]
+
+        class Slow(threading.Thread):
+            def start(self):
+                now[0] += 100
+                super().start()
+        clock = mock.Mock(monotonic=lambda: now[0])
+        with mock.patch.object(lan, "_reverse", lambda ip: "pc"), mock.patch.object(lan, "time", clock), mock.patch.object(lan.threading, "Thread", Slow):
+            self.assertEqual(len(lan._backs([f"192.168.1.{i}" for i in range(1, 10)], 60)), 9)
 
 
 if __name__ == "__main__":

@@ -371,6 +371,22 @@ class Reading(unittest.TestCase):
                 got, notes = look(fat(files, bits, wipe=True), True)          # formatted: the names of its folder are still there
                 self.same(got, [n for n in THINGS if n != "photo one.png"], "?/")
 
+    def test_half_of_the_place_is_erased(self):
+        """Windows does it in the big FAT32 ones. What is in none of the places it could be is not in the list, and it is said."""
+        photo, far = THINGS["photo one.png"], 65536
+        many = -(-len(photo) // 1024)
+        at = {n: [far + first + i for i in range(many)] for n, first in (("here.png", 1000), ("under.png", 2000), ("blank.png", 3000))}
+        disk = fat([("DCIM", n, photo, True, x) for n, x in at.items()] + [("", "alive.bin", noise(many * 1024, 9), False, at["under.png"])], 32, 72 * MB)
+        for name in at:
+            e = disk.index(b"\xe5" + name[1:-4].upper().encode() + b"~")
+            self.assertEqual(bytes(disk[e + 20:e + 22]), b"\1\0")
+            disk[e + 20:e + 22] = b"\0\0"
+        base = disk.index(photo, disk.index(photo) + 1)                          # the first is «here»; «under» has another one on it
+        disk[base:base + len(photo)] = bytes(len(photo))
+        got, notes = look(disk)
+        self.assertEqual({n: d == photo for n, (_f, d) in got.items()}, {"DCIM/here.png": True})
+        self.assertEqual(notes, {"ud.over": {"n": 1}, "ud.empty": {"n": 1}})
+
     def test_exfat(self):
         torn = [600, 601, 605, 606, 620, 621, 622, 640]
         files = [("Card", n, d, True, torn[:-(-len(d) // 4096)] if n.startswith("IMG") else None) for n, d in THINGS.items()] + [("Card", "alive.png", png(9000, 50), False, None)]
@@ -742,7 +758,8 @@ class Real(unittest.TestCase):
                         cards = [now[at:at + 1024] for at in range(0, len(now), 1024) if now[at:at + 4] == b"FILE" and now[at + 28:at + 32] == (1024).to_bytes(4, "little")] if kind == "ntfs" else None      # the diary of the disk has the same word, by chance in the same place
                         named = {n: [c for c in cards or () if n.encode("utf-16-le") in c[:int.from_bytes(c[24:28], "little")]] for n in lost}      # only what the card uses: after it there is some of the one before
                         known = [n for n in lost if cards is None or named[n]]        # the rest, not even that: its card in the list of the disk is of another file now
-                        over = sum(n["a"]["n"] for n in got["note"] if n["k"] == "ud.over")
+                        over = sum(n["a"]["n"] for n in got["note"] if n["k"] in ("ud.over", "ud.empty"))
+                        self.assertEqual([n for n in lost if kind != "ntfs" and THINGS[n] in now], [], "it is there, and it was not found")
                         self.assertTrue(len(known) <= over and len(lost) < len(THINGS), (lost, {n: [c[:512].hex() for c in x] for n, x in named.items()}, sorted(names), got["note"]))
                         print(f"  {kind}: Windows wrote over all of {known}, and over the cards of {[n for n in lost if n not in known]}")
                     to = TMP / f"to-{kind}"
