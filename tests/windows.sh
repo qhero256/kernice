@@ -7,11 +7,11 @@
 #   starts         tests/windows.py: what is done before Windows starts (what it does if nothing is said)
 #   plain|kernice  tests/least.py: with how little memory it still works, as it comes or with Kernice at its most
 #   turns          tests/least.py: the same PC before Kernice, with it and once it is given back, several times each
-#   gear|trust|few     tests/parts.py: the parts that the PCs of the cloud do not have, and what Windows says of a program that nobody has signed
+#   gear|cuts|trust|few  tests/parts.py: the parts that the PCs of the cloud do not have, and what Windows says of a program that nobody has signed
 set -eu
 cd "$(dirname "$0")/.."
 dist=$1 w=$2 what=${3:-starts}
-case $what in plain|kernice|turns) script=least;; gear|trust|few) script=parts;; *) script=windows;; esac
+case $what in plain|kernice|turns) script=least;; gear|cuts|trust|few) script=parts;; *) script=windows;; esac
 case $w in
   11) iso=https://aka.ms/Win11E-ISO-25H2-en-us;;
   10) iso='https://go.microsoft.com/fwlink/p/?LinkID=2208844&clcid=0x409&culture=en-us&country=us';;

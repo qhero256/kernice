@@ -5,6 +5,7 @@
 python3 tests/more.py dist [piece …]      Only in GitHub Actions, or in a virtual machine with KERNICE_REALLY=1. Without names, every piece.
 real.py sees that everything comes back; this one, that every module does its work."""
 import contextlib
+import email.utils
 import hashlib
 import json
 import os
@@ -462,7 +463,10 @@ def mending():
 @piece()
 def hour():
     """The clock of the PC, seven minutes slow: it is put right with what the internet says."""
-    t, m = time.time(), time.monotonic()
+    # What is right is told by somebody else: a Mac of the cloud came forty seconds slow.
+    said = re.search(r"(?im)^date: *(.+?)\s*$", sh(["curl", "-sI", "-m", "20", "https://api.github.com"])[1])
+    t, m = email.utils.parsedate_to_datetime(said[1]).timestamp() if said else time.time(), time.monotonic()
+    print("   it came off by", round(time.time() - t), "" if said else "(nobody told the hour)", flush=True)
     now = lambda: t + time.monotonic() - m  # noqa: E731
     if LINUX:
         sh([*SUDO, "sh", "-c", "timedatectl set-ntp false; systemctl stop chrony systemd-timesyncd; date -s @$(($(date +%s) - 420))"])

@@ -55,7 +55,9 @@ SPENT = [p for how in ("fast", "nap") for p in ({"step": f"{how}-spent"}, {"step
 HOURS = [p for p in GEAR if p["step"].startswith("hour_") and p["step"] != "hour_zone"]
 QUICK = [{"step": "fast-quick"}, {"step": "quick", "near": 10}]      # turned off and on again at once
 FEW = [HOURS[0], *FAST, *QUICK, HOURS[1], HOURS[2], *SPENT, {"step": "end", "after": H}]      # what is being looked at
-PLANS = {"gear": GEAR, "trust": TRUST, "few": FEW}
+CUTS = [*GEAR[:2], *[p for how in ("back-3", "back-2", "back-3", "boost-22", "back-5", "back-3", "back-14") for p in ({"step": how, "cut": True}, {"step": "boost_after"})],
+        {"step": "waits", "cut": True}, {"step": "waits_after"}]
+PLANS = {"gear": GEAR, "trust": TRUST, "few": FEW, "cuts": CUTS}
 ZONE = -5 * H       # that of the PC: Windows keeps the hour of the place in the board
 LIAR = ("Samsung SSD 870 EVO 2TB", 3907029168, 16777216)      # what it says it is, the sectors it says it has, and the ones there are
 
@@ -302,13 +304,39 @@ STARTS = re.compile(r"\\StartOverride\||\\ClipSVC\\Parameters\|LastHw|\\Control\
                     r"\\Session Manager\\Power\|POSTTime$|\\rdyboost\\Parameters\|(ReadyBootPlanAge|EffectivePends)$|\\Windows Search\\Tracing\\EventThrottleState\||\\Explorer\\BitBucket(\|LastEnum)?( |$)|\\LogonUI\|IdleTime$|\\Control\\BGFX\||\\Control\\\{7746D80F-97E0-4E26-9543-26B41FC22F79\}\\")
 
 
+def touched(new=False):
+    """Where Kernice has written, as its own notes say: values, services, and the folders of the registry that it had to make. It is kept, because the notes go when all goes back."""
+    names = set() if new or not (HERE / "touched.json").exists() else set(keep("touched"))
+    for d in (r["data"] for r in journal()):
+        names.add(str(d.get("at")).lower())
+        names |= {rf"hklm\system\currentcontrolset\services\{d.get('at')}|{x}".lower() for x in ("start", "delayedautostart")}
+        path, made = str(d.get("path")).lower(), str(d.get("made") or "-").lower()
+        while (path + "\\").startswith(made + "\\"):
+            names.add(path)
+            path = path.rpartition("\\")[0]
+    return keep("touched", sorted(names))
+
+
+def written(k):
+    """When something was last written in that folder of the registry."""
+    import winreg
+    hive, _, sub = k.split("|")[1].partition("\\")
+    try:
+        with winreg.OpenKey({"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCU": winreg.HKEY_CURRENT_USER}[hive], sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as f:
+            return time.strftime("%H:%M:%S", time.localtime(winreg.QueryInfoKey(f)[2] / 1e7 - 11644473600))
+    except (OSError, KeyError):
+        return "-"
+
+
 def compared(name):
+    """Where Kernice writes, everything has to be as it was. What moves anywhere else is of Windows, which is never still: it is told, to be looked at."""
     import real
-    was, now, alone = keep("was"), picture(), set(keep("alone"))
+    was, now, alone, its = keep("was"), picture(), set(keep("alone")), set(touched())
     odd = sorted(k for k in real.differ(was, now) if k not in alone and not real.noise(k) and not STARTS.search(k) and not real.own(k, now))
-    for k in odd[:40]:
-        say("   ", k[:170], str(was.get(k))[:60], "|", str(now.get(k))[:60])
-    right(f"{name}: everything is as it was ({len(now)} things, {len(odd)} are not)", not odd)
+    bad = [k for k in odd if real.OURS.search(k) or k.partition("|")[2].lower() in its]
+    for k in bad[:40] + [k for k in odd if k not in bad][:40]:
+        say("    KERNICE" if k in bad else "    windows", k[:170], str(was.get(k))[:60], "|", str(now.get(k))[:60], "| written at", written(k))
+    right(f"{name}: everything is as it was ({len(now)} things, {len(its)} where it writes, {len(bad)} are not, {len(odd) - len(bad)} moved by Windows)", not bad)
 
 
 def ready():
@@ -565,21 +593,44 @@ def dies(name, args, times):
 
 
 def boost(times):
+    touched(True)
     return dies("optimize", plan(True), int(times))
 
 
 def back(times):
     do("optimize", plan(False))
-    say(len(journal()), "changes")
+    say(len(journal()), "changes,", len(touched(True)), "places")
     return dies("restore", {}, int(times))
+
+
+def left(made):
+    """A folder of the registry that had to go and is still there: what is in it, and what Windows says when it is taken out."""
+    import winreg
+    hive, _, sub = made.partition("\\")
+    hive = {"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCU": winreg.HKEY_CURRENT_USER}[hive]
+    try:
+        with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+            many, values, _ = winreg.QueryInfoKey(k)
+            say("still there:", made, [winreg.EnumKey(k, i) for i in range(many)], [winreg.EnumValue(k, i) for i in range(values)], written(f"key|{made}"))
+        winreg.DeleteKeyEx(hive, sub, winreg.KEY_WOW64_64KEY)
+        say("and now it went")
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        say("Windows does not let it go:", e)
 
 
 def boost_after():
     say("what it had written:", len(journal()), [r["key"] for r in journal()][-12:])
     right("its notes can be read", bool(journal()))
+    touched()
+    made = sorted({r["data"]["made"] for r in journal() if r["data"].get("made")})
+    say("folders that it made:", made)
     do("restore")
     right("no change is left written", not journal())
     compared("after the light went out")
+    for m in made:
+        left(m)
 
 
 WAITS = r"HKLM\SYSTEM\kernice-test"
