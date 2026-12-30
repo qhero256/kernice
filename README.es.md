@@ -159,7 +159,7 @@ Estas cifras salen de pruebas de verdad en los equipos de GitHub. Tu PC dará ot
 
 - **Kernice casi no gasta:** de 10 a 14 MB con su ventana abierta en Linux, de 15 a 23 MB en Windows y de 12 a 17 MB en Mac, más el
   navegador que dibuja la ventana. Al cerrarla no queda nada funcionando, salvo el icono junto al reloj, si lo quieres (4 MB en Linux, 9 MB
-  en Windows y de 10 a 14 MB en Mac).
+  en Windows y de 9 a 14 MB en Mac).
 - **Volver atrás es rápido:** entre 3 y 8 segundos para devolverlo todo.
 - **Cómo se prueba:** en Windows 11, Windows Server 2022 y 2025, macOS 15 (con chip Intel y Apple) y seis distribuciones de Linux
   (Ubuntu, Debian, Fedora, AlmaLinux, Arch y openSUSE), un programa instala Kernice, lo cambia todo, pulsa *Dejar mi PC como estaba*,
@@ -180,7 +180,7 @@ Parte de la memoria liberada se vuelve a llenar según usas tus programas: es no
 - **Zona segura:** el programa no ve tus archivos. Si le das internet, puede llegar a la red de tu casa.
 - **Quién está en tu red:** dice qué aparato es, no qué persona. Para echar a alguien, cambia la contraseña en el router.
 - **Mac:** Apple no deja que una app corte el internet de otra, ni trabajar antes de que arranque el sistema. Su memoria
-  ya está bien llevada: con seis programas abiertos, *Liberar memoria* devolvió entre 0 y 480 MB en nuestras pruebas.
+  ya está bien llevada: con seis programas abiertos, *Liberar memoria* devolvió entre 0 y 510 MB en nuestras pruebas.
 
 **❌ No puede, o no quiere:**
 
