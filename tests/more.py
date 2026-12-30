@@ -463,11 +463,14 @@ def mending():
 @piece()
 def hour():
     """The clock of the PC, seven minutes slow: it is put right with what the internet says."""
-    # What is right is told by somebody else: a Mac of the cloud came forty seconds slow.
-    said = re.search(r"(?im)^date: *(.+?)\s*$", sh(["curl", "-sI", "-m", "20", "https://api.github.com"])[1])
-    t, m = email.utils.parsedate_to_datetime(said[1]).timestamp() if said else time.time(), time.monotonic()
-    print("   it came off by", round(time.time() - t), "" if said else "(nobody told the hour)", flush=True)
-    now = lambda: t + time.monotonic() - m  # noqa: E731
+    # What is right is told by somebody else: a Mac of the cloud came forty seconds slow. Some answer with a page they had kept, and its hour: the latest one is good.
+    said = []
+    for who in ("www.google.com", "www.cloudflare.com", "www.microsoft.com"):
+        found = re.search(r"(?im)^date: *(.+?)\s*$", sh(["curl", "-sI", "-m", "20", f"https://{who}"])[1])
+        said += [email.utils.parsedate_to_datetime(found[1]).timestamp() - time.monotonic()] if found else []
+    zero = max(said, default=time.time() - time.monotonic())
+    now = lambda: zero + time.monotonic()  # noqa: E731
+    print("   it came off by", round(time.time() - now()), "" if said else "(nobody told the hour)", flush=True)
     if LINUX:
         sh([*SUDO, "sh", "-c", "timedatectl set-ntp false; systemctl stop chrony systemd-timesyncd; date -s @$(($(date +%s) - 420))"])
     elif MAC:
