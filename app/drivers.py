@@ -158,6 +158,13 @@ SHOWN = {"Net", "Display", "MEDIA", "Bluetooth", "Image", "Camera", "Printer", "
 NO_DRIVER = {1, 18, 28, 31, 39, 52}    # Windows itself says it is missing, broken or not signed
 
 
+def _none(x):
+    """If a piece has no driver at all, as Windows has it written down: the list of INSTALLED still tells of what is not there any more."""
+    import win
+    said = win.values(rf"HKLM\SYSTEM\CurrentControlSet\Enum\{x}")
+    return bool(said) and not (said.get("Driver") or said.get("Service"))
+
+
 def _windows(ctx):
     with ThreadPoolExecutor(3) as pool:    # the three slow questions, at once
         a, b, c = pool.submit(psj, DEVICES, 120), pool.submit(psj, INSTALLED, 180), pool.submit(psj, OFFERED, 400)
@@ -171,14 +178,17 @@ def _windows(ctx):
         ids = [str(x) for x in many(d.get("Ids")) + many(d.get("More")) if x]
         now = installed.get(d["DeviceID"]) or {}
         basic = (d.get("Service") or "").lower() in ("basicdisplay", "basicrender") and d["DeviceID"].upper().startswith("PCI")
+        # A piece that lost its driver without being unplugged stays with none, and Windows says that all is well
+        bare = not (d.get("Service") or d.get("Code")) and d["DeviceID"].split("\\")[0].upper() in ("PCI", "USB") and _none(d["DeviceID"])
+        now = {} if bare else now
         row = {"id": d["DeviceID"], "name": d.get("Name") or (ids[0] if ids else d["DeviceID"]), "kind": d.get("PNPClass") or "", "code": d.get("Code") or 0,
                "driver": {"version": now.get("DriverVersion", ""), "date": now.get("Date", ""), "maker": now.get("DriverProviderName", "")} if now else None, "state": "ok", "found": None}
         offer = next((offers.pop(i.lower()) for i in ids if i.lower() in offers), None)
         if offer:
             row["found"] = {"from": "update", "id": offer["Id"], "name": offer.get("Model") or offer["Title"], "version": (re.findall(r"[\d.]{5,}", offer["Title"]) or [""])[-1],
                             "date": offer.get("Date") or "", "maker": offer.get("Maker") or "", "size": int(offer.get("Size") or 0), "old": False}
-            row["state"] = "missing" if row["code"] in NO_DRIVER or basic else "update"
-        elif row["code"] in NO_DRIVER or basic:
+            row["state"] = "missing" if row["code"] in NO_DRIVER or basic or bare else "update"
+        elif row["code"] in NO_DRIVER or basic or bare:
             row["state"] = "missing"
             todo.append((row, ids))
         elif row["code"] in (22, 45, 47):       # switched off by the user, or not plugged in
@@ -214,9 +224,14 @@ def _infs():
 def _driver_back(d):
     """Takes out only what was put, if it is still the same file. Windows then goes back to the one there was, which stays in its store."""
     now, bad = _infs(), []
-    for name, sha in d["new"].items():
-        if now.get(name) == sha and run(["pnputil", "/delete-driver", name, "/uninstall", "/force"], 180)[0] not in (0, 259, 3010):
+    mine = [name for name, sha in d["new"].items() if now.get(name) == sha]
+    used = [x["DeviceID"] for x in psj(INSTALLED, 180) if (x.get("InfName") or "").lower() in mine] if mine else []
+    for name in mine:
+        if run(["pnputil", "/delete-driver", name, "/uninstall", "/force"], 180)[0] not in (0, 259, 3010):
             bad.append(name)
+    for x in used:
+        if _none(x):       # it had none before: found anew, Windows says again that its driver is missing. Without this it would keep quiet
+            run(["pnputil", "/remove-device", x], 60)
     run(["pnputil", "/scan-devices"], 60)
     if bad:
         raise OSError(" ".join(bad))
@@ -342,7 +357,9 @@ def _put_in(ctx, items):
 
 # ----------------------------------------------------------------------------------------------------------------------------- Linux
 FIRMWARE = [("iwlwifi", "firmware-iwlwifi"), ("rtl_nic|rtw8|rtlwifi|rtl_bt", "firmware-realtek"), ("ath1|ath9|qca", "firmware-atheros"), ("amdgpu|radeon", "firmware-amd-graphics"),
-            ("brcm", "firmware-brcm80211"), ("b43", "firmware-b43-installer"), ("i915|mediatek|nvidia", "firmware-misc-nonfree"), ("sof|intel/", "firmware-sof-signed")]
+            ("brcm", "firmware-brcm80211"), ("b43", "firmware-b43-installer"), ("i915|mediatek|nvidia", "firmware-misc-nonfree"), ("sof|intel/", "firmware-sof-signed"),
+            (r"regulatory\.db", "wireless-regdb")]
+FIRMWARE_AT = "/lib/firmware"
 CLASSES = {"01": "HDC", "02": "Net", "03": "Display", "04": "MEDIA", "0d": "Net", "28": "Net"}
 
 
@@ -381,11 +398,19 @@ def _choices():
     return out
 
 
+def _lost(kernel):
+    """The files that a part asked for when the PC started, and that are not here. The wifi of Intel asks for the newest first, and the one it finds is good."""
+    files = set(re.findall(r"(?:Direct firmware load for|failed to load firmware) ([\w./-]+)", kernel))
+    if re.search(r"iwlwifi .*loaded firmware version", kernel):
+        files = {f for f in files if not f.startswith("iwlwifi")}
+    return sorted(f for f in files if ".." not in f and not any(os.path.exists(f"{FIRMWARE_AT}/{f}{end}") for end in ("", ".zst", ".xz")))
+
+
 def _linux(ctx):
     ctx.say("dr.look")
     names, choices, out = _names(), _choices(), []
     kernel = run(["journalctl", "-k", "-b", "--no-pager", "-o", "cat"], 30)[1]
-    lost = sorted(set(re.findall(r"(?:Direct firmware load for|failed to load firmware) ([\w./-]+)", kernel)))
+    lost = _lost(kernel)
     for d in sorted(Path("/sys/bus/pci/devices").glob("*")):
         cls, ids = read(d / "class")[2:4], f"{read(d / 'vendor')[2:]}:{read(d / 'device')[2:]}"
         module = os.path.basename(os.path.realpath(d / "driver")) if (d / "driver").exists() else ""
@@ -404,44 +429,56 @@ def _linux(ctx):
         out.append(row)
     for f in lost[:12]:
         pack = next((p for rx, p in FIRMWARE if re.search(rx, f)), None)
-        pack = next((p for p in (pack, "linux-firmware") if p and tool("apt-cache") and _exists(p) and not _has(p)), None)
+        every = () if pack == "wireless-regdb" else ("linux-firmware",)
+        pack = next((p for p in (pack, *every) if p and tool("apt-cache") and _exists(p) and not _has(p)), None)
         out.append({"id": f"fw {f}", "name": f, "kind": "firmware", "code": 0, "driver": None, "state": "missing" if pack else "wrong",
                     "found": {"from": "distro", "id": pack, "name": pack, "version": "", "date": "", "maker": "", "size": 0, "old": False} if pack else None})
     return out
 
 
 def _install_linux(ctx, items):
+    import parcels
     if not tool("apt-get"):
         raise Refused("err.nodriver")
     allowed = {p for rows in _choices().values() for p, _, builtin in rows if not builtin} | {p for _, p in FIRMWARE} | {"linux-firmware"}
     done, failed, plan = [], [], []
     ctx.say("dr.list")
-    run(["apt-get", "update", "-qq"], 300)
+    run(["apt-get", *parcels.WAIT, "update", "-qq"], 600)
     for i in items:
         p = str(i["id"])
         if p not in allowed:
             failed.append({"id": p, "key": "err.nodriver", "a": {}})
             continue
-        want = [p]
         m = re.match(r"nvidia-driver-(\d+(?:-server)?(?:-open)?)$", p)
         ready = _ready(m[1]) if m else []
-        if ready:
-            want += ready       # made and signed by the distribution: nothing to compile
-        elif "enabled" in run(["mokutil", "--sb-state"], 10)[1] and (m or "dkms" in p):
+        ways = [[p, *ready]] if ready else []       # made and signed by the distribution: nothing to compile
+        compiled = m or "dkms" in p
+        if not compiled or "enabled" not in run(["mokutil", "--sb-state"], 10)[1]:
+            ways.append([p, *(_compiled(m and m[1]) if compiled else [])])
+        if not ways:
             failed.append({"id": p, "key": "err.secureboot", "a": {}})
             continue
-        code, text = run(["apt-get", "-s", "-y", "--no-remove", "install", *want], 120)
+        for want in ways:      # the one already made goes with one version of the driver: with updates pending, it is not that of today
+            code, text = run(["apt-get", "-s", "-y", "--no-remove", "install", *want], 120)
+            behind = re.search(r"^Inst linux-(image|modules)-\d", text, re.M) or "unmet dependencies" in text and "remove is disabled" not in text
+            if not code and not behind:      # a new kernel comes with the updates, with all its pieces: brought from here, the next start would have no wifi
+                break
         new = re.findall(r"^Inst (\S+) (?!\[)", text, re.M)
-        if code or re.search(r"^Remv ", text, re.M) or not new:
-            failed.append({"id": p, "key": "err.conflict", "a": {}})
+        if code or behind or re.search(r"^Remv ", text, re.M) or not new:
+            failed.append({"id": p, "key": "err.behind" if behind else "err.conflict", "a": {}})
             continue
         plan.append((p, want, new))
     for n, (p, want, new) in enumerate(plan):
         ctx.say("dr.put", name=p)
         ctx.bar(n / len(plan))
+        code, text = parcels.bring(ctx, want)
+        if code:
+            failed.append({"id": p, "key": "err.failed", "a": {"why": text[-200:]}})
+            continue
         journal().add("dr.done", "packages", {"at": p, "new": new}, "drivers")
-        code, text = run(["apt-get", "-y", "--no-remove", "-o", "Dpkg::Options::=--force-confold", "install", *want], 3600, env={"DEBIAN_FRONTEND": "noninteractive"}, line=ctx.line)
-        broken = re.search(r"(Bad return status for module build|Error! |dpkg: error processing)", text)
+        code, text = run(["apt-get", *parcels.WAIT, "-y", "--no-remove", "-o", "Dpkg::Options::=--force-confold", "install", *want], 7200, env=parcels.QUIET, line=ctx.line)
+        broken = re.search(r"(Bad return status for module build|Error! |dpkg: error processing)", text) or \
+            p.startswith("nvidia-driver-") and run(["modinfo", "-k", platform.release(), "nvidia"], 20)[0]      # without it, the next start is a black screen
         if code or broken:
             j = journal()
             j.undo(ids=[r["id"] for r in j.all() if r["kind"] == "packages" and r["data"].get("at") == p])
@@ -457,9 +494,19 @@ def _ready(version):
     mine = f"linux-modules-nvidia-{version}-{kernel}"
     if not _exists(mine):
         return []
+    return [mine, *(x for x in (f"linux-modules-nvidia-{version}-{_tail(kernel)}",) if _exists(x))]
+
+
+def _compiled(version):
+    """What it needs to be made here, for the kernel that is running and for the next ones."""
+    kernel = platform.release()
+    return [*(x for x in (f"nvidia-dkms-{version}",) if version and _exists(x)), *(x for x in (f"linux-headers-{kernel}", f"linux-headers-{_tail(kernel)}") if _exists(x) and not _has(x))]
+
+
+def _tail(kernel):
+    """How the packages that follow this kernel end."""
     flavour, r = re.sub(r"^[\d.]+-\d+-", "", kernel), _release()
-    tail = next((x for x in (f"{flavour}-hwe-{r}", f"{flavour}-{r}", flavour) if _has(f"linux-image-{x}")), flavour)
-    return [mine, *(x for x in (f"linux-modules-nvidia-{version}-{tail}",) if _exists(x))]
+    return next((x for x in (f"{flavour}-hwe-{r}", f"{flavour}-{r}", flavour) if _has(f"linux-image-{x}")), flavour)
 
 
 def _release():

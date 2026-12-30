@@ -187,6 +187,21 @@ class Mac(unittest.TestCase):
         self.assertEqual([(x["name"], x["kind"], x["up"], x["bad"]) for x in out["net"]["links"]], [("en0", "wifi", True, 3), ("bridge0", "cable", True, 0)])
 
 
+class Worn(unittest.TestCase):
+    """How worn a battery is, from the numbers it gives to Windows."""
+
+    def test_what_a_battery_says(self):
+        box = lambda new, full, cycles=0, kind=0x80000000: struct.pack("<I4s4s6I", kind, b"", b"LION", new, full, 0, 0, 0, cycles)      # noqa: E731
+        now = lambda rate: struct.pack("<3Ii", 0, 0, 0, rate)      # noqa: E731
+        nothing = {"health": None, "cycles": None, "watts": None}
+        for rows, want in (([], nothing), ([(b"", b"")], nothing), ([(box(50000, 35000, 312), now(-12345))], {"health": 70, "cycles": 312, "watts": 12.3}),
+                           ([(box(50000, 51000), now(-1 << 31))], {"health": 100, "cycles": None, "watts": None}),      # as new, and it does not know what comes out
+                           ([(box(100, 90, 5, 0xC0000000), now(8000))], nothing),       # it counts in percent: that says nothing of how worn it is
+                           ([(box(0xFFFFFFFF, 40000), now(0))], nothing), ([(box(40000, 30000, 10), now(5000)), (box(20000, 9000, 90), now(2500))], {"health": 65, "cycles": 90, "watts": 7.5})):
+            with self.subTest(want):
+                self.assertEqual(sensors.worn(rows), want)
+
+
 class Free(unittest.TestCase):
     """Less memory in use in a Mac."""
 

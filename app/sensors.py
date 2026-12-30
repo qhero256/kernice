@@ -21,7 +21,7 @@ if WIN:
 
 HOT = {"cpu": 88, "gpu": 87, "disk": 60, "battery": 50, "board": 80, "other": 90}      # from here on, it is too much for that part
 HOT_SSD = 75      # it works well where a disk that turns suffers
-_last, _held = {}, threading.Lock()
+_last, _held, _asked = {}, threading.Lock(), {}
 
 
 def _num(path):
@@ -99,10 +99,8 @@ def _linux():
         if d.name == "lo" or not (d / "device").exists():       # only real cards: not the ones of virtual machines or VPN
             continue
         wifi, up = (d / "wireless").exists() or (d / "phy80211").exists(), read(d / "operstate") == "up"
-        m = re.search(rf"^\s*{re.escape(d.name)}:\s+\S+\s+([\d.]+)\s+(-?[\d.]+)", read("/proc/net/wireless"), re.M) if wifi else None
-        dbm = float(m[2]) if m else 0
         speed = _num(d / "speed") if up and not wifi else None
-        links.append({"name": d.name, "kind": "wifi" if wifi else "cable", "up": up, "mbps": speed if speed and speed > 0 else 0, "signal": max(0, min(100, round(2 * (dbm + 100)))) if dbm < 0 else None,
+        links.append({"name": d.name, "kind": "wifi" if wifi else "cable", "up": up, "mbps": speed if speed and speed > 0 else 0, "signal": _linux_signal(d.name) if wifi and up else None,
                       "bad": sum(_num(d / "statistics" / n) or 0 for n in ("rx_errors", "tx_errors"))})
     out["net"] = {"links": links, "down": _sum("down", "rx_bytes", links), "up": _sum("up", "tx_bytes", links)}
     disks = []
@@ -120,6 +118,18 @@ def _linux():
                               "watts": round(abs(power) / 10**6, 1) if power else None}
             break
     return out
+
+
+def _linux_signal(dev):
+    """How well the wifi arrives, of a hundred. The newest cards are not in the old list of the system: those are asked with «iw», every ten seconds."""
+    m = re.search(rf"^\s*{re.escape(dev)}:\s+\S+\s+[\d.]+\s+(-?[\d.]+)", read("/proc/net/wireless"), re.M)
+    if not m and tool("iw"):
+        at, m = _asked.get(dev, (-99, None))
+        if time.monotonic() - at > 10:
+            m = re.search(r"signal:\s+(-?\d+)", run(["iw", "dev", dev, "link"], 5)[1])
+            _asked[dev] = time.monotonic(), m
+    dbm = float(m[1]) if m else 0
+    return max(0, min(100, round(2 * (dbm + 100)))) if dbm < 0 else None
 
 
 def _sum(name, stat, links):
@@ -191,6 +201,33 @@ def _windows_gpu():
     return temps, fans
 
 
+def _windows_battery():
+    """How worn the battery is, how many times it was charged and what comes out of it now, asked to the battery itself."""
+    import win
+    rows = []
+    for path in win.interfaces("72631e54-78a4-11d0-bcf7-00aa00b7b32a"):
+        with contextlib.suppress(OSError), win.device(path, 0x80000000) as ask:
+            tag = ask(0x294040, bytes(4), 4)       # without a battery in its place there is no number
+            if any(tag):
+                rows.append((ask(0x294044, tag + bytes(8), 36), ask(0x29404C, tag + bytes(16), 16)))
+    return worn(rows)
+
+
+def worn(rows):
+    """From what each battery answers (what it is, how it goes) to what is shown. With two of them, both count."""
+    full = new = cycles = 0
+    watts = None
+    for info, now in rows:
+        kind, a, b, n = (int.from_bytes(info[i:i + 4], "little") for i in (0, 12, 16, 32)) if len(info) >= 36 else (0, 0, 0, 0)
+        if kind & 0x40000000 or not 0 < a < 0xFFFFFFFF or not 0 < b < 0xFFFFFFFF:      # it counts in percent, or does not know
+            continue
+        new, full, cycles = new + a, full + b, max(cycles, n)
+        rate = int.from_bytes(now[12:16], "little", signed=True) if len(now) >= 16 else 0
+        if rate and rate != -(1 << 31):
+            watts = (watts or 0) + abs(rate) / 1000
+    return {"health": min(100, round(full * 100 / new)) if new else None, "cycles": cycles or None, "watts": round(watts, 1) if watts else None}
+
+
 VIRTUAL = re.compile(r"(isatap|teredo|loopback|virtual|vmware|hyper-v|tap-|tunnel|wireguard|npcap|bluetooth)", re.I)
 
 
@@ -214,7 +251,7 @@ def _windows():
     s = (ctypes.c_ubyte * 12)()
     ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s))
     if s[1] not in (128, 255) and s[2] <= 100:
-        out["battery"] = {"pct": s[2], "charging": s[0] == 1, "health": _last.get("wear"), "cycles": None, "watts": None}
+        out["battery"] = {"pct": s[2], "charging": s[0] == 1, **_windows_battery()}
     return out
 
 
@@ -275,5 +312,5 @@ def wifi_signal():
     if WIN:
         m = re.search(r":\s*(\d{1,3})\s?%", run(["netsh", "wlan", "show", "interfaces"], 15)[1])
         return int(m[1]) if m else None
-    return next((x["signal"] for x in live()["net"]["links"] if x["kind"] == "wifi" and x["up"]), None) if LINUX else None
+    return next((x["signal"] for x in live()["net"]["links"] if x["kind"] == "wifi" and x["up"] and x["signal"] is not None), None) if LINUX else None
 

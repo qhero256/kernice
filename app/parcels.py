@@ -44,15 +44,23 @@ def _note(key, group, at, new):
                 j.change(r["id"], {**r["data"], "new": sorted({*r["data"]["new"], *new})})
 
 
+def bring(ctx, names, *how):
+    """Only downloads them. With a slow internet, what is cut is this, when nothing has been touched yet, and never an installation halfway."""
+    return run(["apt-get", *WAIT, "-o", "Acquire::Retries=3", "-d", "-y", "--no-remove", *how, "install", *names], 3600, env=QUIET, line=ctx.line)
+
+
 def put(ctx, key, group, names, at=None):
     """Installs and writes down what came with it, so that all of it can go. If it does not end well, nothing stays."""
     t, before, at = manager(), have(), at or names[0]
     if not t or not before:
         raise Refused("err.notools", name=names[0])
-    there = {_bare(n) for n in before}
-    _note(key, group, at, {n for n in names if _bare(n) not in there})       # if the light goes out halfway, at least this is known
     if t == "apt-get":
         run(["apt-get", *WAIT, "update", "-qq"], 600, env=QUIET, line=ctx.line)
+        code, text = bring(ctx, names, "--no-install-recommends")
+        if code:
+            raise Refused("err.failed", why=text[-160:])
+    there = {_bare(n) for n in before}
+    _note(key, group, at, {n for n in names if _bare(n) not in there})       # if the light goes out halfway, at least this is known
     code, text = run([t, *PUT[t], *names], 1800, env=QUIET, line=ctx.line)
     _note(key, group, at, {n for n in have() - before if _bare(n) in text})      # only what this order names: something else could be installing at the same time
     if code:

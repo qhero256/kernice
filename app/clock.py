@@ -4,6 +4,7 @@
 complain. Here the hour comes back by itself: from the internet, or, without it, worked out from the last one that was good."""
 from __future__ import annotations
 
+import calendar
 import contextlib
 import email.utils
 import http.client
@@ -69,6 +70,37 @@ def has_own():
     return not LINUX or os.path.isdir("/sys/class/rtc") and bool(os.listdir("/sys/class/rtc"))
 
 
+# The last start of Windows. R: which one. B: what the board said, in the hour it keeps (Windows 11 writes it down). F: that Windows did not believe it, and
+# went on from the last hour it had seen. Windows 10 does not say so, but it shows: what comes from the board is always half past a second, and the
+# other one is not; and between turning off and that start there is not even the time that a PC needs to start. Seen in both, in the cloud.
+START = r"""$k='Microsoft-Windows-Kernel-'; $z=[datetime]'1970-01-01'; function half($e){ $e.Properties[6].Value.Ticks % 5000000 -eq 0 }
+$g=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName=$k+'General';Id=12,13} -MaxEvents 40); $b=@(Get-WinEvent -FilterHashtable @{LogName='System';ProviderName=$k+'Boot';Id=238} -MaxEvents 1)
+if($g.Count -gt 1 -and $g[0].Id -eq 12){ $on=$g[0].Properties[6].Value.ToUniversalTime(); $f=-not (half $g[0])
+if($f){ if($g[1].Id -eq 13){ $f=($on-$g[1].Properties[0].Value.ToUniversalTime()).TotalSeconds -lt 3 } else { $f=@($g | Where-Object { $_.Id -eq 12 -and (half $_) }).Count -gt 0 } }
+$h=$null; if($b.Count -and $b[0].RecordId -gt $g[0].RecordId -and $b[0].Properties.Count -gt 2){ $h=($b[0].Properties[2].Value.ToUniversalTime()-$z).TotalSeconds }
+[pscustomobject]@{R=$g[0].RecordId;B=$h;F=$f} }"""
+
+
+def board(up, note=None):
+    """What the board would say now, by what it said when this start began. None if it is not known.
+    Many systems hide it: if the board woke up in the past, they put the last hour they saw, which is all the night behind."""
+    if WIN:
+        import win
+        said = (psj(START, 60) or [{}])[0]
+        if note is not None:       # a start is looked at once: a PC that turns off without closing Windows does not write another
+            if said.get("R") is None or said["R"] == note.get("start"):
+                return None
+            note["start"] = said["R"]
+        if (said.get("B") or 0) > 0:
+            own = win.get(r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation", "RealTimeIsUniversal")
+            return said["B"] - (0 if own else time.localtime().tm_gmtoff) + up
+        return 1 + up if said.get("F") else None       # some hour that could not be: which one, it does not say
+    if not LINUX or not has_own():
+        return None
+    said = re.findall(r"setting system clock to .*\((\d+)\)", run(["journalctl", "-k", "-b", "-g", "setting system clock to", "-o", "cat", "--no-pager"], 10)[1])
+    return int(said[-1]) + up if said else None
+
+
 def dead():
     """Signs that the battery of the board is spent: the list of them."""
     out = []
@@ -84,6 +116,8 @@ def dead():
         if re.search(r"rtc.*(?:low voltage|battery.*(?:low|dead)|date/time (?:is )?invalid)", text, re.I) and "ck.says" not in out:
             out.append("ck.says")
     elif WIN:
+        if 86400 < (board(0) or 0) < 1735689600:      # 2025
+            out.append("ck.year")
         rows = psj("Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-General';Id=1;StartTime=(Get-Date).AddDays(-60)} -MaxEvents 200"
                    " | ForEach-Object { [pscustomobject]@{D=(([datetime]$_.Properties[0].Value)-([datetime]$_.Properties[1].Value)).TotalSeconds} }", 60)
         if sum(1 for r in rows if (r.get("D") or 0) > 30 * 86400) >= 2:      # a PC that wakes up also writes one, with the days it slept: two of a month do not fit in sixty days
@@ -128,7 +162,7 @@ def guess(note, up, now):
     last = note.get("last", 0)
     if not last:
         return None
-    gaps = note.get("gaps", [])[-10:]
+    gaps = note.get("dark", [])[-5:] or [g for g in note.get("gaps", [])[-10:] if g > 600]      # the times that the board forgot it say more; a restart, nothing
     return max(last + (statistics.median(gaps) if gaps else 0) + up, now)
 
 
@@ -142,6 +176,50 @@ def uptime():
     return time.time() - int((re.search(r"sec = (\d+)", run(["sysctl", "-n", "kern.boottime"], 5)[1]) or [0, time.time()])[1])
 
 
+# Windows comes with a «fast startup» that is not a start: its inside is kept on the disk and goes on where it was, as when it is left asleep there. It
+# writes a 27 that says so (1 or 2) and, just before, a 1 with the hour that it took from the board. When the board has forgotten it, there is no such 1:
+# it goes on from the hour it was turned off, all the night behind. Seen in Windows 10 and 11, in the cloud.
+WAKES = "*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot' or @Name='Microsoft-Windows-Kernel-General'] and (EventID=1 or EventID=27)]]"
+
+
+def wakes():
+    """The last time that Windows came back from the disk: [which one, whether the board had forgotten the hour, when]. None if the last one was a whole start."""
+    rows = []
+    for x in run(["wevtutil", "qe", "System", "/q:" + WAKES, "/rd:true", "/c:60", "/f:xml"], 30)[1].split("<Event ")[1:]:
+        m = [re.search(p, x) for p in (r"<EventID[^>]*>(\d+)<", r"<EventRecordID>(\d+)<", r"SystemTime=['\"]([\d-]+T[\d:]+)", r"Name=['\"](?:BootType|Reason)['\"]>(\w+)<")]
+        if all(m):
+            rows.append((int(m[0][1]), int(m[1][1]), m[2][1], int(m[3][1], 0)))
+    for i, (what, n, at, kind) in enumerate(rows):
+        if what == 27:
+            took = any(w == 1 and k == 2 and n - r < 40 for w, r, _, k in rows[i + 1:])
+            return [n, not took, calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%S"))] if kind in (1, 2) else None
+    return None
+
+
+def since(note):
+    """(which start of the PC this is, the seconds it has been on, whether it is known that the board had forgotten the hour)"""
+    from disks import boot_id
+    here, up = boot_id(), uptime()
+    if not WIN:
+        return here, up, False
+    import win
+    slept, woke = win.asleep()
+    if not woke:
+        return here, up, False
+    old = note.get("woke") or [here, 0, None]
+    last = old[2] if old[0] == here else None
+    if old[:2] != [here, round(woke)]:       # it woke up: was it from the disk? It is looked at once
+        found = wakes()
+        if found and found != last:
+            last = found
+        elif up - woke < 300:       # Windows may not have written it yet
+            return f"{here}.{last[0]}" if last else here, up, False
+        note["woke"] = [here, round(woke), last]
+    if not last:
+        return here, up, False
+    return f"{here}.{last[0]}", max(0, min(x for x in (up - woke, time.time() - last[2], up) if x >= 0)), last[1] and woke - slept < 600
+
+
 def zoned(off, t):
     """Windows and Linux on the same PC: one writes the hour of the place in the board and the other reads it as the one of Greenwich. What it is
     wrong by is then the time zone (or the hour of the summer), and the battery is fine."""
@@ -152,14 +230,29 @@ def zoned(off, t):
 @action("clock", "root")
 def fix(_ctx, args):
     """Puts the hour right. {auto: the look of every start, which does nothing if it is already right}"""
-    from disks import boot_id
-    off = ask()     # it can take a good while: the clock is looked at afterwards
-    note, now, up, here = load(FILE, {}), time.time(), uptime(), boot_id()
-    lost = now < BORN or note.get("boot") != here and now < note.get("last", 0) - 120      # time does not go back while the PC is off: the board forgot it
+    note, now, began = load(FILE, {}), time.time(), time.monotonic()
+    here, up, forgot = since(note)
+    new, last, own = note.get("boot") != here, note.get("last", 0), now
+    # An hour that was worked out here is worth less than the one of a board that gives one after the last that was really seen: it was put right by somebody
+    known = last if note.get("sure", True) or forgot or not has_own() else note.get("from", last)
+    lost = now < BORN or new and now < known - 120      # time does not go back while the PC is off: the board forgot it
+    if new and not lost:
+        own = 1 + up if forgot and now - up > last - 120 else "." not in here and board(up, note) or now
+    for _ in range(3):
+        t, count = time.time(), time.monotonic()
+        off = ask()
+        if abs(time.time() - t - (time.monotonic() - count)) < 1:      # if not, somebody put it right meanwhile, and what was asked is of the hour before
+            break
+    late = time.monotonic() - began
+    now, up = time.time(), up + late     # what came before can take its time: the clock is looked at now
+    if new and not lost:
+        lost = own < known - 15 * 3600 and (off is not None or now - up < last + 2700)      # the system hid it (`last` can be half an hour old). Fewer hours could be the ones of another place
+    gap = None
     if off is not None:
         good = now + off
-        if note.get("boot") != here and note.get("last") and not lost:
-            note["gaps"] = [*note.get("gaps", []), max(0, good - up - note["last"])][-20:]
+        if new and last and note.get("sure") and good - up >= last:       # both hours are good, also with the battery spent: this is how long it was off
+            gap = good - up - last
+            note["gaps"] = [*note.get("gaps", []), gap][-20:]
         if abs(off) > (30 if args.get("auto") else 1):
             put(good)
         how = "net"
@@ -169,14 +262,19 @@ def fix(_ctx, args):
             raise Refused("err.nohour")
         put(good)
         how = "sum"
+        note.setdefault("from", last)
     else:
         good, how = now, "own"
     moved = abs(good - now) > 30
-    if lost and note.get("boot") != here and not (zoned(off, good) if off is not None else BORN < now and note.get("last", 0) - now < 15 * 3600):
+    if lost and new and not (zoned(good - own, good) if off is not None else BORN < own and last - own < 15 * 3600):
+        if gap is not None:
+            note["dark"] = [*note.get("dark", []), gap][-5:]
         note["backs"] = [*note.get("backs", []), good][-5:]        # without internet, less than a day back could be a time zone too: it is not blamed
     if moved:
         note["fixed"] = [*note.get("fixed", []), {"t": int(good), "by": round(good - now), "how": how}][-20:]
-    note.update(last=good, boot=here, sure=how != "sum")
+    note.update(last=good, boot=here, sure=how == "net" or how == "own" and note.get("sure", True))       # one that was worked out is not good until somebody says so
+    if note["sure"]:
+        note.pop("from", None)
     save(FILE, json.dumps(note))
     return {"how": how, "moved": round(good - now) if moved else 0, "right": how == "net", "lost": lost}
 
@@ -185,10 +283,12 @@ def tick():
     """Every look writes down the hour, so there is always a last good one. Costs one small file an hour."""
     from disks import boot_id
     note, now = load(FILE, {}), time.time()
-    if note.get("boot") != boot_id() or now < BORN or not note.get("sure"):
+    was, here = note.get("woke"), since(note)[0] if WIN else boot_id()
+    if note.get("boot") != here or now < BORN or not note.get("sure"):
         return fix(None, {"auto": True})
-    if not -120 <= now - note.get("last", 0) <= 1800:       # also if it was put back with the PC on: that was its owner, or the system
-        note["last"] = now
+    late = not -120 <= now - note.get("last", 0) <= 1800       # also if it was put back with the PC on: that was its owner, or the system
+    if late or note.get("woke") != was:
+        note["last"] = now if late else note["last"]
         save(FILE, json.dumps(note))
     return None
 

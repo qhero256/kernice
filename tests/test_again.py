@@ -20,6 +20,7 @@ os.environ["KERNICE_STATE"] = str(TMP / "state")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
 import battery  # noqa: E402
 import core  # noqa: E402
+import disks  # noqa: E402
 import devices  # noqa: E402
 import drivers  # noqa: E402
 import games  # noqa: E402
@@ -291,12 +292,26 @@ class Cut(Case):
         flag, back = core.STATE / "game.on", []
         core.journal().add("gm.x", "many", {"at": "x", "back": []}, "game")
         self.swap(games, journal=lambda: types.SimpleNamespace(undo=back.append))
-        flag.touch()
+        flag.write_text(disks.boot_id())
         core.leftovers()
         self.assertEqual((back, flag.exists()), ([], True))        # it is being played now
         os.utime(flag, (1, 1))
         core.leftovers()
         self.assertEqual((back, flag.exists()), (["game"], False))
+        for left in ("another start", ""):        # it started again in twenty seconds; the light can leave the note empty too
+            flag.write_text(left)
+            core.leftovers()
+            self.assertFalse(flag.exists())
+        self.assertEqual(back, ["game"] * 3)
+
+    def test_who_is_already_the_administrator(self):
+        """The order does not go through the other door: what was left is taken out the same."""
+        self.swap(core, is_admin=lambda: True)
+        seen = []
+        self.swap(core, leftovers=lambda: seen.append(1))
+        with mock.patch.dict(core.ACTIONS, {"t": {"root": lambda *_: {}, "first": "root"}}), mock.patch.object(core, "door", lambda n: core.ACTIONS[n]):
+            core.perform("t", {}, CTX)
+        self.assertEqual(seen, [1])
 
     def test_a_driver(self):
         self.swap(core, is_admin=lambda: True)
@@ -488,6 +503,84 @@ class Flat(Case):
         (self.mine / "org.d").write_text("[Context]\nshared=!network;ipc;\nfilesystems=home;\n")
         wall._unflat({"at": "flatpak:org.d", "old": ""})
         self.assertEqual((self.mine / "org.d").read_text(), "[Context]\nshared=ipc\nfilesystems=home;\n")
+
+
+class Disk:
+    """A disk of so many pieces, that says it has more: those further on are the first ones again."""
+
+    def __init__(self, real, says, used=1.0):
+        self.size, self.real, self.buf, self.wrote = says * genuine.PIECE, real, bytearray(genuine.MB), 0
+        self.data = [os.urandom(16) if n < real * used else b"\0" for n in range(real)]
+
+    def read(self, pos, size=genuine.MB):
+        for i in range(size // genuine.PIECE):
+            x = self.data[(pos // genuine.PIECE + i) % self.real]
+            self.buf[i * genuine.PIECE:(i + 1) * genuine.PIECE] = x * (genuine.PIECE // len(x))
+        return 0.001
+
+    def close(self):
+        pass
+
+
+class Twice(Case):
+    """A disk that lies about its size is found by only reading, before anything is written on top of what the person has."""
+    CTX = core.Ctx(lambda x: None)
+
+    def look(self, disk, most=(3, 1)):
+        disk.buf = Bytes(disk.buf)
+        return genuine.twice(self.CTX, disk, most)
+
+    def test_it_begins_again(self):
+        for used in (1, 0.3):
+            self.assertEqual(self.look(Disk(16384, 16384 * 7, used)), 16384 * 4096)
+
+    def test_it_does_not_go_on_when_it_already_knows(self):
+        """In a disk that says 10 TB each finding is new, and each one took two seconds: it went on for five minutes."""
+        disk, asked, turns = Disk(4096, 4096 * 5000), [], genuine._turns
+        with mock.patch.object(genuine, "_turns", side_effect=lambda r, far, seen: asked.append(far) or turns(r, far, seen)):
+            self.assertEqual(self.look(disk), 4096 * 4096)
+        self.assertLess(len(asked), 20)
+
+    def test_all_of_them_were_twice_the_size(self):
+        with mock.patch.object(genuine.random, "randrange", side_effect=lambda n, was=genuine.random.randrange: was(n) if n != 4096 * 13 else 4096 * 6 * was(1, 3) + was(4096)):
+            self.assertEqual(self.look(Disk(4096, 4096 * 13)), 4096 * 4096)
+
+    def test_it_says_the_truth(self):
+        self.assertIsNone(self.look(Disk(65536, 65536)))
+        self.assertIsNone(self.look(Disk(65536, 65536, 0.2)))
+        self.assertIsNone(self.look(Disk(65536, 65536, 0)))
+
+    def test_copies_of_a_file_or_of_a_whole_system_are_not_a_lie(self):
+        d = Disk(65536, 65536, 0.5)
+        d.data[40000:50000] = d.data[1000:11000]
+        self.assertIsNone(self.look(d))
+        d = Disk(65536, 65536)
+        d.data[33000:65000] = d.data[1000:33000]
+        self.assertIsNone(self.look(d))
+
+    def test_if_it_lies_nothing_is_written(self):
+        d, folder = {"id": "sdz", "name": "X", "state": "ok", "size": 16384 * 7 * 4096}, tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        for full in (False, True):
+            with mock.patch.multiple(genuine.disks, part=lambda p: (d, {"at": folder}), Raw=lambda path: self.disk, device=lambda d: "x"), mock.patch.object(core, "is_admin", return_value=True), \
+                    mock.patch.object(core, "leftovers"), mock.patch.object(genuine, "spread") as a, mock.patch.object(genuine, "fill") as b, mock.patch.object(genuine.shutil, "disk_usage", return_value=mock.Mock(free=1 << 40)):
+                self.disk = Disk(16384, 16384 * 7)
+                self.disk.buf = Bytes(self.disk.buf)
+                got = core.perform("genuine_size", {"part": "sdz1", "full": full}, self.CTX)
+                self.assertEqual((got["verdict"], got["holds"], a.called, b.called), ("fake", 16384 * 4096, False, False))
+                self.disk = Disk(16384, 16384)
+                self.disk.buf = Bytes(self.disk.buf)
+                a.return_value = b.return_value = {"checked": 1, "lost": 0, "of": 1, "holds": 1}
+                with mock.patch.object(genuine, "twice", return_value=None):
+                    self.assertEqual(core.perform("genuine_size", {"part": "sdz1", "full": full}, self.CTX)["verdict"], "fine")
+                self.assertEqual((a.called, b.called), (not full, full))
+
+
+class Bytes(bytearray):
+    """As the memory that `Raw` fills: a piece of it is a copy that does not change any more."""
+
+    def __getitem__(self, x):
+        return bytes(super().__getitem__(x))
 
 
 class Honest(Case):

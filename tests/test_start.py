@@ -183,7 +183,8 @@ class Charge(Case):
             self.assertEqual((self.now(), self.now("BAT1")), ((str(n - 5 if n < 100 else 0), str(n)),) * 2)
         self.assertEqual(core.read(self.supply / "mouse/charge_control_end_threshold"), "100")
         rule = battery.RULE.read_text()
-        self.assertEqual(re.findall(r'KERNEL=="(\w+)", ATTR{(\w+)}!="80", ATTR{\2}="80"$', rule, re.M), [("BAT0", "charge_control_end_threshold"), ("BAT1", "charge_control_end_threshold")])
+        both = 'ATTR{charge_control_end_threshold}!="80", ATTR{charge_control_start_threshold}="0", ATTR{charge_control_end_threshold}="80", ATTR{charge_control_start_threshold}="75"'
+        self.assertEqual(re.findall(r'KERNEL=="(\w+)", (.+)$', rule, re.M), [("BAT0", both), ("BAT1", both)])
         self.assertEqual(core.journal().undo("battery")[1], [])
         self.assertEqual((self.now(), self.now("BAT1"), battery.RULE.exists()), (("90", "95"), ("0", "100"), False))
 

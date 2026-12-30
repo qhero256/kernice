@@ -41,17 +41,45 @@ CRON = Path("/etc/cron.d/kernice-boot")
 SCRIPT = """#!/bin/sh
 # Kernice: what has to be set again each time this PC starts. «kernice undo» takes it away.
 w() { [ -e "$1" ] && echo "$2" > "$1" 2>/dev/null; }
+d() {
+  while read -r k m _; do [ "$k" != MemTotal: ] || break; done < /proc/meminfo
+  d=0
+  while read -r p _ k _; do case "$p" in /dev/zram*) ;; /*) d=$((d + k)) ;; esac; done < /proc/swaps
+  [ $((d * 2)) -ge "$m" ]
+}
+q() {
+  while read -r p _; do
+    case "$p" in /dev/zram*) continue ;; /dev/*) ;; /*) p=$(findmnt -nvo SOURCE -T "$(printf %b "$p")" 2>/dev/null) || return ;; *) continue ;; esac
+    r=$(lsblk -nPso TYPE,ROTA,TRAN,NAME "$p" 2>/dev/null | grep '^TYPE="disk"') || return
+    case "$r" in *'ROTA="1"'*|*'TRAN="usb"'*|*'NAME="mmcblk'*) return 1 ;; esac
+  done < /proc/swaps
+}
 z() {
   grep -q '^/dev/zram' /proc/swaps && return
+  if d; then [ "$m" -ge 114688 ] || return; [ "$m" -ge 655360 ] || ! q || return; elif [ "$m" -le 1048576 ]; then m=$((m * 2)); elif [ "$m" -le 4194304 ]; then m=$((m * 3 / 2)); fi
+  [ "$m" -le 8388608 ] || m=8388608
   modprobe zram 2>/dev/null
   n=0
   [ "$(cat /sys/block/zram0/disksize 2>/dev/null)" = 0 ] || n=$(cat /sys/class/zram-control/hot_add) || return
   for a in zstd lz4 lzo-rle; do echo $a > /sys/block/zram$n/comp_algorithm 2>/dev/null && break; done
-  echo "$1" > /sys/block/zram$n/disksize && mkswap /dev/zram$n >/dev/null && swapon -p 100 /dev/zram$n && echo $n > /run/kernice-zram
+  echo "${m}K" > /sys/block/zram$n/disksize && mkswap /dev/zram$n >/dev/null && swapon -p 100 /dev/zram$n && echo $n > /run/kernice-zram
 }
 v() { grep -q '^/dev/zram' /proc/swaps && w "$1" "$2"; }
+a() { d || v "$1" "$2"; }
+t() { grep -q '\\[always\\]' "$1" 2>/dev/null && w "$1" "$2"; }
 """
-ONLY_ZRAM = ("/proc/sys/vm/swappiness", "/proc/sys/vm/page-cluster", "/proc/sys/vm/watermark_boost_factor", "/sys/module/zswap/parameters/enabled")     # good with it, and bad if it did not turn on
+# d: whether there is a good part of the memory kept on the disk too: half of the RAM or more (estimated). Nothing goes there until the compressed one is
+# full, so a big one takes all the RAM and the programs die with the disk still empty. As big as the RAM, and reading ahead as before (the disk needs it), more
+# programs fit than without Kernice, with a fast disk and with a slow one (measured with 160, 256, 512 and 768 MB). With 128 MB (87 for the programs) it takes
+# what they need to go to the disk, and 2 fit instead of 32: there is none
+# q: whether the disk where that is kept is one without moving parts, and inside the PC (a card or a USB may say the same and be slow). With one of those and
+# little memory there is none either: it takes the RAM of the big programs, and Firefox took 14 to 19 s to open instead of 4 to 11 (384 MB).
+# From 768 MB on it is the other way round: 1.8 and 2.6 s with it, 2.4 and 4.6 without. The limit, 640, is between what was measured
+AHEAD = "/proc/sys/vm/page-cluster"
+# With less than 512 MB Linux turns the large pages off by itself. Any value but «never» wakes up what makes them, and that keeps memory apart for it that the
+# programs lose: it is only set where they are on for everything
+LARGE = "/sys/kernel/mm/transparent_hugepage/enabled"
+ONLY_ZRAM = ("/proc/sys/vm/swappiness", AHEAD, "/proc/sys/vm/watermark_boost_factor", "/sys/module/zswap/parameters/enabled")     # good with it, and bad if it did not turn on
 
 
 def _boot(change):
@@ -72,8 +100,8 @@ def _boot(change):
     if not os.path.isdir("/run/systemd/system") and not CRON.parent.is_dir():
         raise Refused("err.noboot")        # it would be lost the next time the PC starts, and nobody would know
     save(STATE / "boot.json", data)
-    rows = [f"z {int(data['zram'])}"] if data.get("zram") else []
-    rows += [f"{'v' if p in ONLY_ZRAM else 'w'} '{p}' '{v}'" for p, v in sorted(data.get("sys", {}).items())]
+    rows = ["z"] if data.get("zram") else []       # how big, it is seen at each start: the PC may have another memory by then
+    rows += [f"{'a' if p == AHEAD else 't' if p == LARGE else 'v' if p in ONLY_ZRAM else 'w'} '{p}' '{v}'" for p, v in sorted(data.get("sys", {}).items())]
     save(sh, SCRIPT + "\n".join(rows) + "\nexit 0\n")
     if os.path.isdir("/run/systemd/system"):
         UNIT.write_text(f"[Unit]\nDescription=Kernice: memory settings\nAfter=local-fs.target systemd-sysctl.service\n\n"
@@ -91,6 +119,12 @@ def at_boot(key, path, value):
     journal().add(key, "boot", {"at": path})
     _boot(lambda d: d.setdefault("sys", {}).update({path: str(value)}))
     return True
+
+
+def renewed():
+    """Another version of Kernice is in: what is set at each start is written its way. What is on now waits for the next start."""
+    if (STATE / "boot.json").exists():
+        _boot(lambda _d: None)
 
 
 @undoes("boot")
@@ -119,9 +153,20 @@ def has_zram():
     return bool(re.search(r"^/dev/zram", read("/proc/swaps"), re.M))
 
 
+def on_disk(least=0):
+    """The same as `d` in what runs at each start. With `least`, only if the PC has less than those kB."""
+    m = re.search(r"^MemTotal:\s+(\d+)", read("/proc/meminfo"), re.M)
+    return bool(m) and not 0 < least <= int(m[1]) and sum(int(k) for k in re.findall(r"^/(?!dev/zram)\S+\s+\S+\s+(\d+)", read("/proc/swaps"), re.M)) * 2 >= int(m[1])
+
+
+def quick():
+    """Is what is kept on the disk on a fast one? It asks what runs at each start, so that both say the same."""
+    return ok(["/bin/sh", "-c", SCRIPT + "q"], 10)
+
+
 def can_zram():
     """Some kernels, like those of rented machines, come without it."""
-    return has_zram() or os.path.isdir("/sys/class/zram-control") or ok(["modinfo", "zram"], 10)
+    return has_zram() or not on_disk(114688) and not (on_disk(655360) and quick()) and (os.path.isdir("/sys/class/zram-control") or ok(["modinfo", "zram"], 10))
 
 
 @tweak("zram", "linux", when=can_zram)
@@ -130,12 +175,9 @@ def zram():
         return
     if run(["modprobe", "zram"], 20)[0] and not os.path.isdir("/sys/class/zram-control"):
         raise Refused("err.nozram")
-    gb = 1 << 30
-    ram = machine.facts()["ram"]
-    size = min(8 * gb, int(ram * (2 if ram <= gb else 1.5 if ram <= 4 * gb else 1))) // 4096 * 4096
     journal().add("zram", "zram", {"at": "zram"})
     journal().add("zram", "boot", {"at": "zram"})
-    _boot(lambda d: d.update(zram=size))
+    _boot(lambda d: d.update(zram=True))
     run(["/bin/sh", str(STATE / "boot.sh")], 60)
     if not has_zram():
         raise Refused("err.nozram")
@@ -149,8 +191,8 @@ def vm():
     if not at_boot("vm", "/proc/sys/vm/swappiness", 180):
         at_boot("vm", "/proc/sys/vm/swappiness", 100)
     # watermark_scale_factor stays as it is: 125, as others advise, takes 3.7 % of the RAM from the programs (550 MB of 16 GB, measured)
-    for name, value in (("page-cluster", 0), ("watermark_boost_factor", 0)):
-        at_boot("vm", f"/proc/sys/vm/{name}", value)
+    for path in ([] if on_disk() else [AHEAD]) + ["/proc/sys/vm/watermark_boost_factor"]:
+        at_boot("vm", path, 0)
     if read("/sys/module/zswap/parameters/enabled") == "Y":   # compressing twice is of no use
         at_boot("vm", "/sys/module/zswap/parameters/enabled", "N")
 
@@ -161,10 +203,10 @@ def lru():
         at_boot("lru", "/sys/kernel/mm/lru_gen/enabled", "0x0007")
 
 
-@tweak("thp", "linux", level=2, when=lambda: os.path.exists("/sys/kernel/mm/transparent_hugepage/enabled"))
+@tweak("thp", "linux", level=2, when=lambda: os.path.exists(LARGE))
 def thp():
-    if "[always]" in read("/sys/kernel/mm/transparent_hugepage/enabled"):
-        at_boot("thp", "/sys/kernel/mm/transparent_hugepage/enabled", "madvise")
+    if "[always]" in read(LARGE):
+        at_boot("thp", LARGE, "madvise")
 
 
 def unit_state(unit, user=False):

@@ -48,6 +48,10 @@ def main(argv):
     if first == "tray" and argv[1:2] not in (["on"], ["off"]):          # the icon next to the clock, which loads nothing of the rest
         import tray
         return tray.main(argv[1:])
+    if first == "ready":       # the package of another version has just been put
+        import tweaks
+        tweaks.renewed()
+        return 0
     if first == "farewell":
         import setup
         return setup.others() if argv[1:2] == ["others"] else setup.farewell(argv[1:2] == ["mine"])

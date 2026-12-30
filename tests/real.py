@@ -518,12 +518,21 @@ def main(folder):
     left = report("what did not come back", {k for k in changed if back.get(k) != ready.get(k) and not own(k, back)}, ready, after, back)
     if left:
         BAD.append(f"{len(left)} settings did not come back")
-    if WIN:
+    if WIN and os.environ.get("KERNICE_WEB"):
+        got = sh(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "Get-Content -Raw -Encoding UTF8 $env:K_SCRIPT | iex"], env={"K_SCRIPT": str(HERE.parent.parent / "uninstall.ps1")})
+        print("UNINSTALL", got[0], (got[1] + got[2])[-600:])
+        if "nothing of Kernice is left" not in got[1]:
+            BAD.append("uninstall.ps1 failed")
+        gone()
+    elif WIN:
         un = next(Path(r"C:\Program Files\Kernice").glob("unins*.exe"))
         print("UNINSTALL", sh([str(un), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])[0])
         gone()
-    else:
-        kernice("uninstall", data=False)
+    else:                   # as people do it: the line of the README, read through a pipe
+        got = sh(["sh", "-c", 'sh < "$1"', "sh", str(HERE.parent.parent / "uninstall.sh")])
+        print("UNINSTALL", got[0], (got[1] + got[2])[-600:])
+        if got[0]:
+            BAD.append("uninstall.sh failed")
     end = picture()
     left = report("what stays after removing it", {k for k in differ(before, end) - alone if ready.get(k) != before.get(k) or after.get(k) != before.get(k) or "kernice" in k.lower()}, before, end)
     if left:

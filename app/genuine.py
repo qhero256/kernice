@@ -4,13 +4,15 @@
 
 Three proofs, from the cheapest to the surest: what the disk says of itself (its maker's number has to be the one of its brand), how it behaves
 (a memory card gives itself away with small pieces in any order) and how much really fits in it (written and read back in the free space).
-What the person has is not touched: everything is done in files of our own, deleted at the end."""
+Everything is done in files of our own, deleted at the end. But in a disk that lies, what is written further on can go on top of what the person
+has: that is why, before writing along the free space, it is looked for by only reading (`twice`)."""
 from __future__ import annotations
 
 import contextlib
 import ctypes
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -21,7 +23,7 @@ from pathlib import Path
 
 import core
 import disks
-from core import LINUX, MAC, WIN, Refused, action, needs_root, psj, read, run
+from core import LINUX, MAC, WIN, Refused, action, checks, psj, read, run
 
 if WIN:
     from ctypes import wintypes as w
@@ -107,15 +109,9 @@ def _mac_find(tree, name, above=None):
 
 
 def _windows_trim(n):
-    k = win.k32
-    k.CreateFileW.restype, k.CreateFileW.argtypes = w.HANDLE, [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
-    h = k.CreateFileW(rf"\\.\PhysicalDrive{int(n)}", 0, 3, None, 3, 0, None)
-    if h in (None, w.HANDLE(-1).value):
-        return None
-    ask, said, got = (w.DWORD * 3)(8, 0, 0), (ctypes.c_ubyte * 12)(), w.DWORD()      # StorageDeviceTrimProperty
-    good = k.DeviceIoControl(w.HANDLE(h), 0x2D1400, ctypes.byref(ask), 12, ctypes.byref(said), 12, ctypes.byref(got), None)
-    k.CloseHandle(w.HANDLE(h))
-    return bool(said[8]) if good and got.value >= 9 else None
+    with contextlib.suppress(OSError), win.device(rf"\\.\PhysicalDrive{int(n)}") as ask:
+        said = ask(0x2D1400, bytes([8]) + bytes(11), 12)      # StorageDeviceTrimProperty
+        return bool(said[8]) if len(said) >= 9 else None
 
 
 def papers(d, c):
@@ -300,6 +296,61 @@ def look(ctx, args):
 
 
 # ------------------------------------------------------------------------------------------------------------- how much really fits in it
+PIECE = 4096
+
+
+def twice(ctx, r, most=(15, 20)):
+    """A disk that lies usually begins again when it ends: the same place answers in several numbers. That is seen by only reading, and before writing
+    anything. Gives how much there really is, or None if it does not repeat itself. `most`: seconds for learning what it has, and for looking for it elsewhere."""
+    seen, pos, step, end = {}, 0, MB, time.monotonic() + most[0]
+    while pos + MB <= r.size and len(seen) < 1 << 17 and time.monotonic() < end and not ctx.stop.is_set():
+        fresh = len(seen)
+        if r.read(pos) is not None:
+            for n in range(0, MB, PIECE):
+                b = r.buf[n:n + PIECE]
+                if b != b[:1] * PIECE:      # what is empty is the same everywhere
+                    seen.setdefault(hash(b), pos + n)
+        step = MB if len(seen) > fresh else min(step * 2, max(MB, r.size // 2000 // MB * MB))
+        pos += step
+        ctx.bar(0.4 * (1 - (end - time.monotonic()) / most[0]))
+    room, proofs, good, end = 0, 0, set(), time.monotonic() + most[1]
+    while seen and proofs < 4 and time.monotonic() < end and not ctx.stop.is_set():
+        for _ in range(500):
+            if proofs == 4 or ctx.stop.is_set():      # each one takes some seconds in a slow disk
+                break
+            at = random.randrange(r.size // PIECE) * PIECE
+            key = hash(r.buf[:PIECE]) if r.read(at, PIECE) is not None else None
+            far = abs(at - seen[key]) if key in seen else 0
+            if far and (far in good or _turns(r, far, seen)):
+                good.add(far)
+                room, proofs = math.gcd(room, far), proofs + 1      # each one is that size, or several times it
+            elif far:
+                del seen[key]       # two equal files, no more
+        ctx.bar(0.4 + 0.6 * (1 - (end - time.monotonic()) / most[1]))
+    for p in (2, 3, 5, 7, 11, 13):      # by chance, all of them could be twice the size, or three times
+        while room and room % (p * PIECE) == 0 and _turns(r, room // p, seen):
+            room //= p
+    return room or None
+
+
+def _turns(r, far, seen):
+    """Is the whole disk the same again that much further on? From its very first piece, and not only a part, as with a copy of a file or of a system."""
+    if far > r.size * 0.9:
+        return False
+    known = [x for x in random.sample(list(seen.values()), min(200, len(seen))) if x + far < r.size]
+    odd = full = 0
+    for at in [0, *known[:64], *(random.randrange((r.size - far) // PIECE) * PIECE for _ in range(200))]:
+        a = r.buf[:PIECE] if r.read(at, PIECE) is not None else None
+        b = r.buf[:PIECE] if r.read(at + far, PIECE) is not None else None
+        if None not in (a, b) and a != b:
+            odd += 1
+            if not at or odd > 4:       # some pieces may be changing while they are looked at
+                return False
+        elif a and b:
+            full += a != a[:1] * PIECE
+    return full >= 16
+
+
 def block(seed, n):
     """A megabyte that can only be the number n of this test: 4 KB pieces, each with its own number."""
     h = hashlib.blake2b(seed + n.to_bytes(8, "little"), digest_size=32).digest()
@@ -401,7 +452,7 @@ def fill(ctx, folder, free):
         over()
 
 
-def _size(ctx, args):
+def _where(args):
     d, p = disks.part(args.get("part"))
     if d["state"] == "bad":
         raise Refused("err.copyfirst")
@@ -411,6 +462,11 @@ def _size(ctx, args):
     free = shutil.disk_usage(folder).free
     if free < 1 << 30:
         raise Refused("err.space", need=1 << 30, free=free)
+    return d, folder, free
+
+
+def _size(ctx, args):
+    d, folder, free = _where(args)
     try:
         got = fill(ctx, folder, free) if args.get("full") else spread(ctx, folder, free)
     except OSError as e:
@@ -423,12 +479,26 @@ def _size(ctx, args):
 
 @action("genuine_size", "root")
 def _size_root(ctx, args):
-    return _size(ctx, args)
+    """Only an administrator reads the disk itself. In Windows he also leaves the marks: nobody else may take the room without filling it."""
+    d = _where(args)[0]
+    ctx.say("dk.reading", name=d["name"])
+    room = None
+    with contextlib.suppress(OSError):
+        r = disks.Raw(disks.device(d))
+        try:
+            room = twice(ctx, r)
+        finally:
+            r.close()
+    if ctx.stop.is_set():
+        raise Refused("job.stopped")
+    if room:
+        return {"checked": room, "lost": 1, "of": 1, "holds": room, "verdict": "fake", "size": d["size"], "stopped": False}
+    return _size(ctx, args) if WIN and not args.get("full") else {}
 
 
 @action("genuine_size", "user")
 def _size_user(ctx, args):
-    return {} if WIN and not args.get("full") else _size(ctx, args)
+    return {} if ctx.got.get("verdict") or WIN and not args.get("full") else _size(ctx, args)
 
 
-needs_root("genuine_size", lambda a: WIN and not a.get("full"))
+checks("genuine_size", _where)

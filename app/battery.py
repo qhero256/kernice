@@ -77,8 +77,9 @@ def _linux_set(n):
                     journal().add("battery", "battery", {"at": str(b / start), "old": 0}, "battery")     # undone first: the start out of the way, and then each one goes back to its place
                 if good:
                     done = True
-                    now = read(b / end)
-                    lines.append(f'ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="{b.name}", ATTR{{{end}}}!="{now}", ATTR{{{end}}}="{now}"')
+                    now, first = read(b / end), read(b / start)
+                    also = (f'ATTR{{{start}}}="0", ', f', ATTR{{{start}}}="{first}"') if first else ("", "")      # also here the start is out of the way first
+                    lines.append(f'ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="{b.name}", ATTR{{{end}}}!="{now}", {also[0]}ATTR{{{end}}}="{now}"{also[1]}')
                 break
         else:
             kinds = read(b / "charge_types")

@@ -99,11 +99,33 @@ class Words(unittest.TestCase):
         """What it says to press is written in the window just like that, and its pictures and files are there."""
         for name, code in (("README.md", "en"), ("README.es.md", "es")):
             text, labels = (ROOT / name).read_text("utf-8"), {v.strip() for v in book(code).values()}
-            part = text[text.index("## 🖱️"):text.index("## 🗑️")] + text[text.index("## ✨"):text.index("## 📏")]
+            part = text[text.index("## 🖱️"):text.index("## 📏")]
             told = re.findall(r"\*\*([^*|\n]+)\*\*", part) + re.findall(r"(?<!\*)\*([^*|\n]+)\*(?!\*)", part)
             self.assertEqual([], [x for m in told for x in m.split(" → ") if x not in labels], name)
             links = re.findall(r"(?:src=\"|\]\()(?!https?:|\.\./|#)([^\")]+)", text)
             self.assertEqual([], [x for x in links if not (ROOT / x).exists()], name)
+
+    def test_the_readme_says_how_to_remove_it_next_to_how_to_install_it(self):
+        """One line for each system to put it and one to take it away, before anything else, and they are the ones of the scripts."""
+        raw = "https://raw.githubusercontent.com/qhero256/kernice/main/"
+        for name in ("README.md", "README.es.md"):
+            text = (ROOT / name).read_text("utf-8")
+            put, away = text[text.index("## 📥"):text.index("## 🗑️")], text[text.index("## 🗑️"):text.index("## 🖱️")]
+            for part, word in ((put, "install"), (away, "uninstall")):
+                for line in (f"irm {raw}{word}.ps1 | iex", f"curl -fsSL {raw}{word}.sh | sh"):
+                    self.assertIn(f"\n{line}\n```", part, name)
+                    self.assertIn(f"#   {line}\n", (ROOT / line.split("/")[-1].split(" ")[0]).read_text("utf-8"))
+
+    def test_nothing_is_left_of_the_tool_that_wrote_it(self):
+        """Both READMEs were published with the end of a tool call stuck to their last line."""
+        junk = re.compile(r"</?(?:antml:)?(?:content|invoke|parameter|function_calls)\b[^>\n]*>\s*$", re.M)
+        places = ("app", "ui", "tests", "packaging", "docs", ".github")
+        files = [f for d in places for f in (ROOT / d).rglob("*") if f.is_file()] + [f for f in ROOT.iterdir() if f.is_file()]
+        for f in files:
+            if f.suffix in (".md", ".py", ".js", ".json", ".css", ".html", ".yml", ".sh", ".ps1", ".xml", ".txt"):
+                self.assertIsNone(junk.search(f.read_text("utf-8", "replace")), f)
+        for name, end in (("README.md", "No warranty."), ("README.es.md", "Sin garantía.")):
+            self.assertTrue((ROOT / name).read_text("utf-8").endswith(end + "\n"), name)
 
 
 if __name__ == "__main__":

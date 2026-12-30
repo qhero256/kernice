@@ -181,8 +181,8 @@ class Real(unittest.TestCase):
 
     def test_the_numbers_of_windows(self):
         old = [28, 0x8000003E, 80, 3000, 0, 0, 0]
-        self.assertEqual(hands._flags("mouse", old, True, 1), [28, 0xBF, 80, 3000, 0, 0, 0])
-        self.assertEqual(hands._flags("mouse", old, True, 0)[1], 0x3F)
+        self.assertEqual(hands._flags("mouse", old, True, 1), [28, 0x3F, 80, 3000, 0, 0, 0])        # with «Num Lock» on: as it comes, 62, plus the 1
+        self.assertEqual(hands._flags("mouse", old, True, 0)[1], 0xBF)
         self.assertEqual(hands._flags("mouse", [28, 0xBF, 80, 3000, 0, 0, 0], False, 1)[1], 0xBE)
         self.assertEqual(hands._flags("sticky", [8, 0x1FA], True, 1), [8, 0x1FB])
         self.assertEqual(hands._flags("sticky", [8, 0x101FB], False, 0), [8, 0x1FA])

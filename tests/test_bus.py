@@ -130,7 +130,7 @@ class Alive(unittest.TestCase):
         cls.end(cls.daemon)
 
     def setUp(self):
-        self.b = bus.Bus(self.address)
+        self.b = bus.Bus(self.address, 30)      # 20 MB, and maybe in a PC with a lot to do
         self.addCleanup(self.b.sock.close)
 
     def ask(self, member, sig="", *args, iface="net.kernice.Test", path="/a/b", timeout=5.0):

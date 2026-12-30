@@ -73,12 +73,41 @@ Open [**⬇ Downloads**](../../releases/latest) and take the one for your system
 | 🐧 Arch and any other | `kernice-…-linux.tar.gz` | Unpack it and run `sh install.sh` in its folder |
 
 > [!NOTE]
-> **Windows or Mac warns you the first time.** Kernice does not have a paid signature yet, and both systems warn about any program
-> without one.
+> **If you download the file, Windows or Mac warns you the first time.** Kernice does not have a paid signature yet, and both systems
+> warn about what comes through the browser without one. **With the command of option 1 that warning does not appear:** the file is
+> checked for you and Windows only asks its usual question, whether you allow it (it says “unknown publisher”).
+>
+> To go on with the file you downloaded:
 > - **Windows:** *More info* → *Run anyway*.
 > - **Mac:** close the notice and go to *System Settings* → *Privacy & Security* → *Open Anyway*.
->
-> With the command of option 1 the file is checked for you.
+
+## 🗑️ Uninstall (as if it had never been there)
+
+First Kernice puts back everything it changed, and then it goes away with everything it brought. One line does it all:
+
+**Windows 10 or 11.** In **Terminal** (or **PowerShell**):
+
+```powershell
+irm https://raw.githubusercontent.com/qhero256/kernice/main/uninstall.ps1 | iex
+```
+
+**Linux or Mac.** In a terminal:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/qhero256/kernice/main/uninstall.sh | sh
+```
+
+They also work if Kernice is broken and does not open. And there are other ways:
+
+| How | Where |
+|---|---|
+| **With the mouse**, in any system | In Kernice: *Automatic* → *Go back* → *Uninstall Kernice* |
+| **With the mouse**, without opening it | *Settings → Apps* in Windows, or the software centre in Linux |
+| **With its own command** | `kernice uninstall` |
+| **Remove it and keep the improvements** | `kernice uninstall --keep` |
+
+What you asked for as a finished job stays done: drivers installed, repairs, and programs or files you deleted. Do you want the drivers and
+the repairs back as well? Press *Leave my PC as it was* first.
 
 ## 🖱️ How to use it
 
@@ -105,18 +134,6 @@ is cleaned out when a program is uninstalled is kept for 30 days, in case you mi
 
 There are things no program can return, and Kernice says so before doing them: memory already freed, cache already deleted, files
 you destroyed on purpose, or a repair that Windows makes to its own files.
-
-## 🗑️ Remove Kernice completely
-
-First it leaves your PC as it was, and then it goes away with everything it brought.
-
-| How | Where |
-|---|---|
-| **With the mouse** | *Settings → Apps* in Windows, or the software centre in Linux |
-| **With a command** (any system) | `kernice uninstall` |
-| **Without Kernice opening** (Linux and Mac) | `curl -fsSL https://raw.githubusercontent.com/qhero256/kernice/main/install.sh \| sh -s -- --remove` |
-
-Want to remove Kernice and **keep the improvements**? `kernice uninstall --keep`
 
 ## ✨ What is inside
 
@@ -152,9 +169,13 @@ These figures come from real runs on GitHub's test machines. Your PC will give o
 
 | What | Before | After |
 |---|---|---|
-| **Linux with 256 MB of memory:** 20 MB programs open at once, all of them answering | 5 | **13** |
+| **Linux without a desktop, 256 MB of memory:** 20 MB programs open at once, all of them answering | 5 | **12** |
+| **The same with 192 MB** | 2 | **7** |
+| **The same with 128 MB** | 0 | **2** |
+| **With 256 MB and 1 GB of reserve on a slow disk, like the ones that spin** | 12 | **16** |
 | **Windows 11 with 16 GB:** memory in use, just after *Optimize* | 3.40 GB | **2.06 GB** |
-| **Windows Server 2025 with 16 GB:** the same | 2.81 GB | **1.50 GB** |
+| **Windows 11 with 4 GB:** memory in use after a restart, nothing open (1788 MB again once everything is put back) | 1785 MB | **1578 MB** |
+| **Windows Server 2025 with 16 GB:** just after *Optimize* | 2.81 GB | **1.50 GB** |
 | **Ubuntu 24.04 with a 1.5 GB program open:** memory in use | 2.66 GB | **1.99 GB** |
 
 - **Kernice itself takes almost nothing:** 10 to 14 MB while its window is open in Linux, 15 to 23 MB in Windows and 12 to 17 MB in Mac, plus the
@@ -168,11 +189,49 @@ These figures come from real runs on GitHub's test machines. Your PC will give o
 
 Part of the freed memory fills up again as you use your programs: that is normal, it is what memory is for.
 
+## 🧠 How much memory it all needs
+
+We took memory away from each machine, little by little, with Kernice at its maximum, until something stopped working well. "Working well" means
+this: the system starts, eight programs open at once, each one shows its window in under a minute and answers, and none closes by itself.
+
+| System | Everything works from | In use, nothing open | In use, all eight open |
+|---|---|---|---|
+| Windows 10 | **1.5 GB** | 721 MB | 1243 MB |
+| Windows 11 | **1.5 GB** | 1078 MB | 1281 MB |
+| Mac with an Apple chip | **2 GB** | 1706 MB | 1738 MB |
+| Mac with an Intel chip | **3 GB** | 2188 MB | 2438 MB |
+| Linux with a desktop (Debian 13, LXQt) | **384 MB** | 185 MB | 281 MB |
+| Debian without a desktop (two 20 MB programs) | **128 MB** | 68 MB | – |
+
+- **In Windows and Mac, Kernice does not lower that minimum:** without it, it is practically the same.
+- **In Linux it does, if the PC has no reserve on the disk:** with a desktop, from 1 GB to 384 MB; without one, from 192 to 128 MB. With 1 GB of
+  reserve on the disk (an SSD), the one with a desktop gets to 384 MB without Kernice too, and programs open equally fast with it and without it.
+- **With 384 MB, that Linux desktop is at its limit:** in 8 of 48 starts its file manager did not open. It happened with Kernice and without it.
+- **With 1 GB,** Windows opens everything, but LibreOffice takes over a minute. **With 512 MB** it starts and is hardly any use.
+- **For Windows 10 we give no figure of what is saved:** from one start to the next, what it uses changes by itself by up to 500 MB. What can be seen is
+  that its services go from 150 to 95 MB.
+- **With 50 MB** a Debian of today does not start: below 128 MB, Linux itself runs out of room.
+
+**What each program takes** on its own, just opened, on a 4 GB machine:
+
+| Program | Windows 10 | Windows 11 | Mac with an Apple chip | Mac with an Intel chip | Linux |
+|---|---|---|---|---|---|
+| Notepad · TextEdit · FeatherPad | 1 MB | 9 MB | 45 MB | 28 MB | 13 MB |
+| Calculator | 18 MB | 27 MB | 33 MB | 28 MB | 46 MB |
+| Paint · Preview · LXImage | 6 MB | 11 MB | 71 MB | 54 MB | 22 MB |
+| Edge · Safari · Chromium | 50 MB | 65 MB | 142 MB | 132 MB | 413 MB |
+| Firefox | 228 MB | 241 MB | 697 MB | 536 MB | 478 MB |
+| LibreOffice Writer | 104 MB | 114 MB | 85 MB | 80 MB | 185 MB |
+
+It is one measurement for each size, on virtual machines, with a disk as fast as a normal SSD and Windows without internet. In the Macs the memory
+is not taken out: it is kept busy, without restarting. Each system counts memory its own way, so compare within a column, not across.
+
 ## ✅ What it can do and ❌ what it can't
 
 **⚠️ It can, with limits:**
 
-- **256 MB of memory:** in Linux, yes (figures above). Windows 10 and 11 do not run with so little, with any program.
+- **256 MB of memory:** in Linux without a desktop, yes (figures above). Windows 10 and 11 do not run with so little, with any program:
+  they need 1.5 GB to work well.
 - **Protection:** Kernice does not replace your antivirus. It works with the one your system already has, and adds what that one
   does not look at.
 - **Making files smaller:** it depends on what is inside. A folder full of repeated things shrinks a lot; a film or a game that
@@ -191,9 +250,12 @@ Part of the freed memory fills up again as you use your programs: that is normal
 - Turn off Windows Update, the antivirus or the firewall to gain speed.
 - Restart trial periods or skip licences. That is not legal.
 
-**🧪 Built in, but not tested on real hardware yet:** batteries of laptops, fake SSDs, installing drivers of old devices, the work
-done before the system starts, stuck pixels, and the icon in KDE, Xfce and Wayland. If you try them, tell us in an
-[*Issue*](../../issues).
+**🧪 Tested on virtual machines with emulated parts, and not yet with real ones:** worn batteries, fake SSDs, disks that are dying, power cuts,
+a dead battery on the board, installing drivers and the work done before the system starts.
+
+**🧪 Built in, but not tested yet:** the charge limit of each brand of laptop, stuck pixels, tidying up a disk of the ones that spin, real
+Bluetooth, cameras and printers, a commercial game, reinstalling the whole of Windows, and *Smart App Control* in Windows 11. If you try any
+of it, tell us in an [*Issue*](../../issues).
 
 ## ❓ Questions
 
@@ -247,6 +309,7 @@ Everything in the window can also be done by typing. `kernice help` shows the wh
 ```bash
 kernice status              # how this PC is
 kernice boost               # optimize everything (--max squeezes it to the maximum)
+kernice auto on             # let it look after the PC by itself (off turns it off)
 kernice squeeze             # free memory
 kernice repair              # see failures and repair
 kernice remove <program>    # uninstall it with no leftovers

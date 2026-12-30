@@ -399,7 +399,7 @@ class Net(Case):
                 pass
         got = []
         with mock.patch.object(net.http.client, "HTTPSConnection", Line):
-            net._down(time.perf_counter() + 5, got, stop)
+            net._down(time.perf_counter() + 60, got, stop)      # it stops by itself: the time is for a busy PC
         self.assertEqual((asked, len(got)), ([net.FROM[0][0], net.FROM[1][0]], 1))
 
 

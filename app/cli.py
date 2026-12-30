@@ -301,7 +301,7 @@ def undo(a):
     got = do("undo", {"ids": x["ids"]})
     if got["failed"]:
         raise Refused("err.undo", n=len(got["failed"]))
-    out(t("cli.done"))
+    out(t("cli.restart" if got.get("restart") else "cli.done"))
 
 
 def restore(a):
@@ -311,6 +311,8 @@ def restore(a):
         out(t("un.done", n=got["undone"]))
         for f in got["failed"]:
             out(f"  ! {called({'group': '', **f})}: {t(f['why'], **f.get('a', {}))}")
+        if got.get("restart"):
+            out(t("ui.restart"))
 
 
 def mode(a):

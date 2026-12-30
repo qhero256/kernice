@@ -24,7 +24,7 @@ from pathlib import Path
 
 import machine
 import memory
-from core import HOME, LINUX, MAC, STATE, USER, WIN, Refused, action, as_root, is_admin, journal, load, ok, open_url, read, run, set_sys, settings, tool
+from core import HOME, LINUX, MAC, STATE, USER, WIN, Refused, action, as_root, is_admin, journal, load, ok, open_url, read, run, save, set_sys, settings, tool
 
 if WIN:
     import win
@@ -385,6 +385,7 @@ CHEAT = re.compile(r"^(easyanticheat|eac|beservice|battleye|vgc|vgk|faceit|ricoc
 
 def _mode(ctx, args):
     """The administrator's side: the processor at full power and what is behind, still. It lasts while the lease is fresh."""
+    from disks import boot_id
     j, group = journal(), "game"
     g, uid = args.get("game") or {}, int(os.environ.get("KERNICE_UID", 0) or 0)
     lease = str(args.get("lease", ""))
@@ -397,8 +398,7 @@ def _mode(ctx, args):
             return False
     j.undo(group)     # what an earlier game could have left
     flag = STATE / "game.on"      # the automatic part leaves this game to us
-    STATE.mkdir(parents=True, exist_ok=True)
-    flag.touch()
+    save(flag, boot_id())
     try:
         full()
         with contextlib.suppress(Refused):

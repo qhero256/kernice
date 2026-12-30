@@ -198,8 +198,8 @@ def _linux(kind):
     if kind == "camera":
         if not list(Path("/dev").glob("video*")):
             return [fault("nocam", "module", name="uvcvideo")] if "Video" in run(["lsusb", "-v"], 15)[1] else [fault("none")]
-        used = run([*("fuser",), *map(str, Path("/dev").glob("video*"))], 10)[1].split() if tool("fuser") else []
-        names = {read(f"/proc/{p}/comm") for p in used if p.isdigit()} - {"pipewire", "wireplumber", ""}
+        used = run(["fuser", *map(str, Path("/dev").glob("video*"))], 10)[1] if tool("fuser") else ""
+        names = {read(f"/proc/{p}/comm") for p in re.findall(r"\s(\d+)[a-zA-Z]*\b", used)} - {"pipewire", "wireplumber", ""}      # «1234m»: the one that is recording
         return [fault("used", name=", ".join(sorted(names)))] if names else []
     if kind == "usb":
         t = run(["journalctl", "-k", "--since", "-1 day", "--no-pager", "-o", "cat", "-g", r"usb .*(descriptor read|not accepting address|unable to enumerate|over-current|disabled by hub)"], 15)[1]

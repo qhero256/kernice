@@ -16,6 +16,8 @@ k32, ntdll, psapi, adv = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.
 k32.OpenProcess.restype, k32.OpenProcess.argtypes = w.HANDLE, [w.DWORD, w.BOOL, w.DWORD]
 k32.CloseHandle.argtypes = [w.HANDLE]
 k32.CreateToolhelp32Snapshot.restype = w.HANDLE
+k32.CreateFileW.restype, k32.CreateFileW.argtypes = w.HANDLE, [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE]
+k32.DeviceIoControl.argtypes = [w.HANDLE, w.DWORD, ctypes.c_void_p, w.DWORD, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD), ctypes.c_void_p]
 k32.GetCurrentProcess.restype = w.HANDLE
 k32.SetProcessInformation.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
 k32.SetPriorityClass.argtypes = [w.HANDLE, w.DWORD]
@@ -116,6 +118,42 @@ def efficient(pid, on=True):
 def priority(pid, cls):
     with opened(pid, 0x0200) as h:
         return bool(h) and bool(k32.SetPriorityClass(h, cls))
+
+
+def asleep():
+    """When it went to sleep and when it woke up, the last time: seconds, in the count of GetTickCount64. Zeros if it has not slept."""
+    f, out = ctypes.WinDLL("powrprof").CallNtPowerInformation, []
+    f.argtypes = [ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.c_void_p, w.ULONG]
+    for what in (15, 14):      # LastSleepTime, LastWakeTime
+        n = ctypes.c_ulonglong(0)
+        out.append(n.value / 1e7 if f(what, None, 0, ctypes.byref(n), 8) == 0 else 0)
+    return tuple(out)
+
+
+@contextlib.contextmanager
+def device(path, rights=0):
+    """A part of the PC, to be asked: ask(code, question, room) gives the bytes it answers, or nothing. Without `rights` it is only asked, never read or written."""
+    h = k32.CreateFileW(path, rights, 3, None, 3, 0, None)
+    if h in (None, w.HANDLE(-1).value):
+        raise OSError(ctypes.get_last_error(), path)
+
+    def ask(code, question=b"", room=64):
+        said, got = ctypes.create_string_buffer(room), w.DWORD()
+        return said.raw[:got.value] if k32.DeviceIoControl(h, code, question, len(question), said, room, ctypes.byref(got), None) else b""
+    try:
+        yield ask
+    finally:
+        k32.CloseHandle(h)
+
+
+def interfaces(guid):
+    """The paths of the parts of the PC of one class, to open them."""
+    import uuid
+    cfg, kind, n = ctypes.WinDLL("cfgmgr32"), uuid.UUID(guid).bytes_le, w.ULONG()
+    if cfg.CM_Get_Device_Interface_List_SizeW(ctypes.byref(n), kind, None, 0) or n.value < 2:
+        return []
+    names = (ctypes.c_wchar * n.value)()
+    return [] if cfg.CM_Get_Device_Interface_ListW(kind, None, names, n, 0) else [x for x in names[:].split("\0") if x]
 
 
 def privilege(name):

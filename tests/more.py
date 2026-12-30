@@ -67,6 +67,8 @@ class Inside:
         t.join(timeout)
         if not row or not row[0]:
             why = "IT DIED" if row else "TOO LONG"      # before stopping it: afterwards it always looks dead
+            if not row and sys.platform == "linux":      # what it was waiting for
+                print(subprocess.run("ps -eo pid,ppid,etimes,stat,args --forest | grep -v '\\[' | tail -n 45 | cut -c1-220; sudo tail -n 12 /var/log/apt/term.log; sudo ls -l /var/cache/apt/archives/partial | tail -n 5", shell=True, stdout=subprocess.PIPE, text=True).stdout, flush=True)  # noqa: S602
             self.p.kill()
             self.p = None
             return {"no": why, "a": timeout, "said": []}
@@ -967,6 +969,29 @@ def ails(kind):
     return {w["k"][3:]: w["a"] for r in (act("dev_look", {"ids": [kind]}) or {}).get("rows", []) for w in r["why"]}
 
 
+def session(**more):
+    """The person of this machine with their own session, as if they had come in: the sound and the settings live in it."""
+    me = os.getuid()
+    sh([*SUDO, "loginctl", "enable-linger", str(me)])
+    os.environ.update(XDG_RUNTIME_DIR=f"/run/user/{me}", DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{me}/bus", **more)
+    for _ in range(30):
+        if os.path.exists(f"/run/user/{me}/bus"):
+            break
+        time.sleep(1)
+    if K.p:      # the one that was open did not know any of this
+        K.p.kill()
+        K.p = None
+    sh(["systemctl", "--user", "daemon-reload"], 30)
+
+
+def ears():
+    """The sound of a desktop, in a machine that has no card."""
+    fetch("pipewire", "pipewire-pulse", "wireplumber", "pulseaudio-utils")
+    session()
+    print("  ", sh(["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"], 60)[:2], flush=True)
+    time.sleep(3)
+
+
 @piece()
 def sound():
     """What always fails, broken on purpose: Kernice has to say what it is and leave it sounding."""
@@ -990,21 +1015,7 @@ def sound():
             now = level()
             right(f"it sounds: {now}", "output muted:false" in now and int(now.split("output volume:")[1].split(",")[0]) >= 10)
         return None
-    fetch("pipewire", "pipewire-pulse", "wireplumber", "pulseaudio-utils")
-    me = os.getuid()
-    sh([*SUDO, "loginctl", "enable-linger", str(me)])
-    os.environ.update(XDG_RUNTIME_DIR=f"/run/user/{me}", DBUS_SESSION_BUS_ADDRESS=f"unix:path=/run/user/{me}/bus")
-    for _ in range(30):
-        if os.path.exists(f"/run/user/{me}/bus"):
-            break
-        time.sleep(1)
-    if K.p:
-        K.p.kill()
-        K.p = None
-    mine = ["systemctl", "--user"]
-    sh([*mine, "daemon-reload"], 30)
-    print("  ", sh([*mine, "restart", "pipewire", "pipewire-pulse", "wireplumber"], 60)[:2], flush=True)
-    time.sleep(3)
+    ears()
     for order in (["sink_name=speakers"], ["media.class=Audio/Source/Virtual", "sink_name=voice"]):
         print("  ", sh(["pactl", "load-module", "module-null-sink", *order], 30)[:2], flush=True)
     time.sleep(2)
@@ -1017,7 +1028,7 @@ def sound():
             right(f"{kind}: it says that it is {what}", what in ails(kind))
             act("dev_fix", {"id": kind})
             right(f"{kind}: it works again", sh(["pactl", f"get-{one}-mute", name], 30)[1].strip().endswith("no") and " 3%" not in sh(["pactl", f"get-{one}-volume", name], 30)[1])
-    print("  ", sh([*mine, "stop", "pipewire-pulse.socket", "pipewire-pulse.service", "pipewire.socket", "pipewire.service", "wireplumber.service"], 60)[:2], flush=True)
+    print("  ", sh(["systemctl", "--user", "stop", "pipewire-pulse.socket", "pipewire-pulse.service", "pipewire.socket", "pipewire.service", "wireplumber.service"], 60)[:2], flush=True)
     right("it says that the sound is stopped", "stopped" in ails("sound"))
     act("dev_fix", {"id": "sound"})
     right("the sound is on again", sh(["pactl", "info"], 30)[0] == 0)
@@ -1140,9 +1151,9 @@ def people(folder):
         print("  ", ana("sh", "-c", "mkdir -p ~/.config/autostart; printf '[Desktop Entry]\\nType=Application\\nName=Zorb\\nExec=/usr/bin/true\\n' > ~/.config/autostart/zorb.desktop"))
     hers()          # the first time Windows makes her folder
     before = hers()
-    for way in ("kernice", "package") if not MAC else ("kernice",):
+    for way in ("kernice", "package", "broken") if not MAC else ("kernice", "broken"):
         print(f"  --- taken away by {way}", flush=True)
-        if way == "package":
+        if way != "kernice":
             install(newest(folder))
         her_kernice("startup_add", {"path": r"C:\Windows\System32\notepad.exe" if WIN else "/System/Applications/Calculator.app" if MAC else "/usr/bin/env"})
         her_kernice("guard_decoys", {"on": True})
@@ -1156,6 +1167,13 @@ def people(folder):
             K.p = None
         if way == "kernice":
             kernice("uninstall", data=False)
+        elif way == "broken":       # it does not even open: the line of the README that takes it away has to do it all the same
+            sh([*SUDO, sys.executable, "-c", "import os, sys; os.remove(sys.argv[1])", os.path.join(inside()[0], "app", "core.py")])
+            top = Path(__file__).resolve().parent.parent
+            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(top / "uninstall.ps1")] if WIN else ["sh", str(top / "uninstall.sh")]
+            got = sh(cmd, 900, env={"KERNICE_FROM": str(newest(folder).parent)})
+            print("  ", cmd, "→", got[0], (got[1] + got[2])[-1500:], flush=True)
+            right("it said that it was broken", "does not open" in got[1] + got[2])
         else:
             cmd = [str(next(Path(inside()[0]).glob("unins*.exe"))), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"] if WIN else [*SUDO, *(
                 ("apt-get", "purge", "-y") if shutil.which("apt-get") else ("dnf", "remove", "-y") if shutil.which("dnf") else ("zypper", "-n", "remove")), "kernice"]
@@ -1166,7 +1184,7 @@ def people(folder):
         gone()
         after = hers()
         for x in sorted(set(before) ^ set(after)):
-            if MAC and "/Library/Preferences/com.apple." in x:      # the Mac makes these on its own, whenever it wants
+            if MAC and re.search(r"/Library/(Preferences/com\.apple\.|Keychains\b)", x):      # the Mac makes these on its own, whenever it wants
                 continue
             wrong(f"{way}: {'left' if x in after else 'lost'} in her folder: {x[:200]}")
         right("nothing of Kernice stays in the machine", not os.path.exists(os.path.join(inside()[0], "app")))

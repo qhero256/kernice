@@ -10,6 +10,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -449,6 +450,32 @@ class Surface(Case, unittest.TestCase):
         self.when("Get-PhysicalDisk", [{"Name": "One", "Health": 1}])
         self.assertTrue(repair.disks()[0]["bad"])
 
+    def test_the_disk_that_is_dying_and_windows_calls_healthy(self):
+        """Seen in Windows 11 and 10: the NVMe disk warns of it and Windows goes on saying 0, «healthy»."""
+        page, asked, door = bytearray(512), [], [50]
+        page[1:3], page[5], page[128:130] = (273 + 41).to_bytes(2, "little"), 7, (1234).to_bytes(2, "little")
+
+        @contextlib.contextmanager
+        def device(path):
+            asked.append(path)
+            yield lambda code, question, room: bytes(48) + bytes(page) if question[0] == door[0] else b""
+        self.swap(self.win, "device", device)
+        self.windows(disks, repair)
+        self.when("Get-PhysicalDisk", [{"Id": "3", "Name": "One", "Size": 10, "Kind": 4, "Bus": "NVMe", "Health": 0, "Wear": None, "V": None}])
+        for door[0], warns, state in ((50, 0, "ok"), (50, 2, "ok"), (50, 4, "bad"), (49, 1, "bad"), (49, 6, "bad")):       # 2 is only that it is hot
+            page[0] = warns
+            d = disks.listing()[0]
+            self.assertEqual((warns, d["state"], d["temp"], d["wear"], d["hours"]), (warns, state, 41, 7, 1234))
+            self.assertEqual((warns, repair.disks()[0]["bad"]), (warns, state == "bad"))
+        self.assertEqual(set(asked), {r"\\.\PhysicalDrive3"})
+
+        @contextlib.contextmanager
+        def nobody(path):
+            raise OSError(5, path)
+            yield
+        self.swap(self.win, "device", nobody)
+        self.assertEqual(disks.listing()[0]["state"], "ok")      # it does not let itself be asked: what Windows says is left
+
     def reads(self, broken):
         tried = []
 
@@ -685,11 +712,46 @@ class Others(Case, unittest.TestCase):
             self.assertEqual(out["done"], [])
         self.assertEqual(self.notes()[0]["data"]["new"], {"oem2.inf": "b"})
 
+    def test_a_piece_that_is_left_with_no_driver(self):
+        """Taking its driver out leaves it with none, and Windows says that all is well: it is found anew, and the list tells it is missing."""
+        self.windows(drivers)
+        net, chip, disk = "PCI\\VEN_1&DEV_1\\1", "PCI\\VEN_1&DEV_2\\2", "PCI\\VEN_1&DEV_3\\3"
+        row = lambda x, inf: {"DeviceID": x, "InfName": inf, "DriverVersion": "1"}      # noqa: E731
+        self.swap(drivers, "_infs", lambda: {"oem1.inf": "a", "oem2.inf": "not the same any more"})
+        key = "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\"
+        rows = [row(net, "oem1.inf"), row(chip, "OEM1.inf"), row(disk, "oem2.inf")]       # and Windows still says them after the driver is gone
+        self.swap(drivers, "psj", lambda *_a: rows)
+        for left, taken in (({"HardwareID": [net]}, [net]), ({}, [])):       # chip: another one takes its place. Nothing at all is an answer that never came
+            did = []
+            self.win.table = {key + net: left, key + chip: {"HardwareID": [chip], "Driver": "{4d36e97d}\\0001"}}
+            self.swap(drivers, "run", lambda order, *_a, did=did, **_k: (did.append(order[1:]), (0, ""))[1])
+            drivers._driver_back({"at": "oem1.inf", "new": {"oem1.inf": "a", "oem2.inf": "b"}})
+            self.assertEqual(did, [["/delete-driver", "oem1.inf", "/uninstall", "/force"], *(["/remove-device", x] for x in taken), ["/scan-devices"]])
+        found = [{"DeviceID": x, "Name": "?", "PNPClass": None, "Service": service, "Code": 0, "Ids": [x], "More": None} for x, service in ((net, None), (chip, None), (disk, "stornvme"), ("SWD\\A\\1", None))]
+        self.win.table[key + net] = {"HardwareID": [net]}
+        self.swap(drivers, "psj", lambda what, *_a: {drivers.DEVICES: found, drivers.INSTALLED: rows, drivers.OFFERED: []}[what])
+        self.swap(drivers, "find_old", lambda _ids: None)
+        self.assertEqual([(r["id"], r["driver"]) for r in drivers._windows(CTX) if r["state"] == "missing"], [(net, None)])
+
     def test_the_date_of_a_laptop_that_slept(self):
         self.windows(clock)
         for jumps, says in (([9 * 86400] * 6, []), ([400 * 86400], []), ([400 * 86400] * 2, ["ck.jumps"])):
             self.when("Kernel-General", [{"D": x} for x in jumps])
             self.assertEqual(clock.dead(), says)
+
+    def test_what_the_board_said_when_windows_started(self):
+        """Windows 11 writes the hour of the board, in that of the place; Windows 10, only that it went on from the last one it had seen."""
+        self.windows(clock)
+        year = 978307203      # the 1st of January of 2001, as in the clouds
+        zone = time.localtime().tm_gmtoff
+        for said, want, signs in (([{"R": 9, "B": year, "F": True}], year - zone + 60, ["ck.year"]), ([{"R": 9, "B": None, "F": True}], 61, []), ([{"R": 9, "B": None, "F": False}], None, []),
+                                  ([{"R": 9, "B": 1798610056, "F": False}], 1798610056 - zone + 60, []), ([], None, [])):
+            self.when("Id=238", said)
+            self.when("Id=1;", [])
+            self.assertEqual((clock.board(60), clock.dead()), (want, signs))
+            note = {}
+            self.assertEqual((clock.board(60, note), clock.board(60, note)), (want, None))      # each start is looked at once
+            self.assertEqual(note, {"start": 9} if said else {})
 
     def test_linux_inside_windows_is_not_what_is_left_over(self):
         self.assertTrue(debloat.NEVER.search("MicrosoftCorporationII.WindowsSubsystemForLinux"))

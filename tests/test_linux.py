@@ -170,6 +170,62 @@ class Programs(Case):
                     mock.patch.object(drivers, "_has", on.__contains__), mock.patch.object(drivers, "_release", lambda: "24.04"):
                 self.assertEqual(drivers._ready("595"), want)
 
+    def test_a_driver_with_updates_pending(self):
+        """The one made for this kernel goes with one version of the driver: with updates pending, it is made here, or it is said what is missing (seen in a real Ubuntu)."""
+        p, kernel, held = "nvidia-driver-620-open", "7.0.0-10-generic", "The following packages have unmet dependencies:\n linux-modules-nvidia-620-open : Depends: x (<= 1)\nE: held broken packages.\n"
+        made, mine = f"nvidia-dkms-620-open linux-headers-{kernel}", f"linux-modules-nvidia-620-open-{kernel} linux-modules-nvidia-620-open-generic"
+        fine, more = f"Inst {p} (620)\n", f"Inst {p} (620)\nInst linux-image-7.0.0-20-generic (7)\n"
+        for ready, locked, module, want in (((0, fine), "enabled", 0, mine), ((100, held), "disabled", 0, made), ((0, more), "disabled", 0, made), ((100, held), "enabled", 0, "err.behind"),
+                                            ((0, more), "enabled", 0, "err.behind"), ((100, "E: Packages need to be removed but remove is disabled.\n"), "enabled", 0, "err.conflict"), ((0, fine), "disabled", 1, "err.failed")):
+            put, journals, came = [], mock.MagicMock(), []
+
+            def run(cmd, *_a, put=put, ready=ready, locked=locked, module=module, came=came, **_k):
+                line = " ".join(cmd)
+                if "-d" in cmd:
+                    came.append(line.split(f"install {p} ")[1])
+                    self.assertFalse(journals.return_value.add.called or journals.add.called)      # until it is all here, nothing is touched
+                    return 0, ""
+                if cmd[0] == "mokutil":
+                    return 0, f"SecureBoot {locked}"
+                if cmd[0] == "modinfo":
+                    return module, ""
+                if "-s" in cmd:
+                    return ready if "linux-modules" in line else (0, fine)
+                if "install" in cmd:
+                    put.append(line.split(f"install {p} ")[1])
+                return 0, ""
+            with mock.patch.object(drivers, "run", run), mock.patch.object(parcels, "run", run), mock.patch.object(drivers, "tool", lambda _n: "x"), mock.patch.object(drivers, "_choices", lambda: {"a": [(p, True, False)]}), \
+                    mock.patch.object(drivers, "_exists", lambda _n: True), mock.patch.object(drivers, "_has", lambda n: n in ("linux-image-generic", "linux-headers-generic")), \
+                    mock.patch.object(drivers, "_release", lambda: "24.04"), mock.patch.object(drivers.platform, "release", lambda: kernel), mock.patch.object(drivers, "journal", lambda j=journals: j):
+                got = drivers._install_linux(mock.MagicMock(), [{"id": p}])
+            if want.startswith("err."):
+                self.assertEqual([f["key"] for f in got["failed"]], [want])
+                self.assertEqual(journals.undo.called, want == "err.failed")
+            else:
+                self.assertEqual((got["done"], put, came), ([p], [want], [want]))
+
+    def test_a_download_that_does_not_come(self):
+        """With a slow internet, what is cut is the download: nothing has been installed, and there is nothing to undo."""
+        orders = []
+
+        def run(cmd, *_a, **_k):
+            orders.append(cmd)
+            return (124, "slow") if "-d" in cmd else (0, "")
+        with mock.patch.object(parcels, "run", run), mock.patch.object(parcels, "manager", lambda: "apt-get"), mock.patch.object(parcels, "have", lambda: {"a"}), mock.patch.object(parcels, "journal") as j:
+            with self.assertRaises(core.Refused):
+                parcels.put(mock.MagicMock(), "k", "g", ["b"])
+        self.assertFalse(j.called)
+        self.assertEqual([o for o in orders if "install" in o and "-d" not in o], [])
+
+    def test_the_pieces_that_a_part_asked_for(self):
+        here = TMP / "firmware"
+        here.mkdir()
+        (here / "b.bin.zst").write_text("")
+        log = "x 0: Direct firmware load for {} failed with error -2\n"
+        with mock.patch.object(drivers, "FIRMWARE_AT", str(here)):
+            self.assertEqual(drivers._lost(log.format("a.bin") + log.format("b.bin") + log.format("iwlwifi-so-86.ucode")), ["a.bin", "iwlwifi-so-86.ucode"])
+            self.assertEqual(drivers._lost(log.format("iwlwifi-so-86.ucode") + "iwlwifi 0000:00:14.3: loaded firmware version 83.e8f84e98.0 so-a0-gf-a0-83.ucode op_mode iwlmvm\n"), [])
+
     def test_the_one_that_rules(self):
         """An apt-get in a Fedora is one more program."""
         for text, tools, want in (("ID=fedora\n", {"apt-get", "dnf"}, "dnf"), ('ID="opensuse-tumbleweed"\nID_LIKE="opensuse suse"\n', {"apt-get", "zypper"}, "zypper"),
@@ -520,6 +576,32 @@ class Mac(Case):
                            "SPNVMeDataType": [{"_items": [{"_name": "TWO", "smart_status": "Failing"}]}]})
         with answers(repair, {"system_profiler": (0, text)}), mock.patch.object(repair, "MAC", True), mock.patch.object(repair, "LINUX", False), mock.patch.object(repair, "WIN", False):
             self.assertEqual(sorted((d["name"], d["bad"]) for d in repair.disks()), [("ONE", False), ("TWO", True)])
+
+
+class Dying(Case):
+    """The disks of the new kind (NVMe) say it in words. Being hot now is not being about to die."""
+
+    def test_words(self):
+        for words, bad in ((["degraded"], True), (["temperature"], False), (["spare", "temperature"], True), ([], False)):
+            u = "org.freedesktop.UDisks2."
+            said = {"Model": {"data": "FAST"}}, {"SmartUpdated": {"data": 1}, "SmartCriticalWarning": {"data": words}, "SmartPowerOnHours": {"data": 7}, "SmartTemperature": {"data": 300}}
+            text = json.dumps({"data": [{"/d": {u + "Drive": said[0], u + "NVMe.Controller": said[1]}, "/b": {u + "Block": {"Device": {"data": [*b"/dev/nvme0n1", 0]}, "Drive": {"data": "/d"}}}}]})
+            for m in (repair, disks):
+                with answers(m, {"busctl": (0, text)}), mock.patch.object(m, "LINUX", True), mock.patch.object(m, "MAC", False), mock.patch.object(m, "WIN", False), mock.patch.object(m, "tool", lambda n: n):
+                    got = repair.disks()[0]["bad"] if m is repair else disks._udisks()["nvme0n1"]["failing"]
+                    self.assertEqual(got, bad, (m.__name__, words))
+
+    def test_which_file_was_there(self):
+        """The system writes two bars before the name when the file is at the top of the disk: the way that is shown has one."""
+        def said(order, *_a, **_k):
+            text = " ".join(map(str, order))
+            return 0, "Block size:               4096\n" if "dumpe2fs" in text else "Block\tInode number\n47107\t17\n" if "icheck" in text else "Inode\tPathname\n17\t//photo 05\n17\t/more/photo\n", ""
+        d = {"id": "sdz", "parts": [{"id": "sdz1", "at": "/mnt/w", "fs": "ext4", "size": 300 << 20}]}
+        with mock.patch.multiple(disks, LINUX=True, WIN=False, MAC=False, run=said, tool=lambda n: n, _num=lambda _p: 2048):
+            self.assertEqual(disks.owners(d, [(2048 + 47107 * 8) * 512]), ["/mnt/w/more/photo", "/mnt/w/photo 05"])
+            d["parts"][0]["at"] = "/"
+            self.assertEqual(disks.owners(d, [(2048 + 47107 * 8) * 512]), ["/more/photo", "/photo 05"])
+
 
 
 if __name__ == "__main__":

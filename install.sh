@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Kernice for Linux and macOS, with one command:
 #   curl -fsSL https://raw.githubusercontent.com/qhero256/kernice/main/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/qhero256/kernice/main/install.sh | sh -s -- --remove      (first it puts your PC back as it was)
+# To remove it, as if it had never been here:
+#   curl -fsSL https://raw.githubusercontent.com/qhero256/kernice/main/uninstall.sh | sh
 # It downloads the package that suits this system, checks it and asks for your password to install it. Inside the .tar.gz, it installs what is next to it.
 # Everything runs from main(), at the end: a shell that reads this through a pipe has read all of it before it starts.
 set -eu
@@ -68,6 +69,7 @@ place() {
       esac; fi
     done
     /usr/bin/python3 -m compileall -q /opt/kernice/app >/dev/null 2>&1 || true
+    [ ! -f /var/lib/kernice/boot.json ] || /usr/bin/python3 -I -B /opt/kernice/app/kernice.py ready || true
   ' sh "$1" || bye "Kernice could not be installed." "No se pudo instalar Kernice."
 }
 

@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Kernice for Windows, with one command in PowerShell:
 #   irm https://raw.githubusercontent.com/qhero256/kernice/main/install.ps1 | iex
-# To remove it (first it puts your PC back as it was):   kernice uninstall
+# To remove it, as if it had never been here:
+#   irm https://raw.githubusercontent.com/qhero256/kernice/main/uninstall.ps1 | iex
 # It downloads the installer, checks it and opens it; Windows asks for your permission.
-$ErrorActionPreference = 'Stop'
 & {
+    $ErrorActionPreference = 'Stop'
     $from = if ($env:KERNICE_FROM) { $env:KERNICE_FROM } else { 'https://github.com/qhero256/kernice/releases/latest/download' }
     $spanish = (Get-UICulture).TwoLetterISOLanguageName -eq 'es'
     function Say($en, $es) { Write-Host $(if ($spanish) { $es } else { $en }) }

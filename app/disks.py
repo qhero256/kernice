@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import stat
+import struct
 import sys
 import time
 from pathlib import Path
@@ -77,7 +78,7 @@ def _udisks():
             if ata and val(ata, "SmartUpdated"):
                 row = {"said": True, "failing": bool(val(ata, "SmartFailing")), "sectors": max(0, int(val(ata, "SmartNumBadSectors"))), "hours": int(val(ata, "SmartPowerOnSeconds")) // 3600, "temp": round(val(ata, "SmartTemperature") - 273.15) if val(ata, "SmartTemperature") else None}
             elif nvme and val(nvme, "SmartUpdated"):
-                row = {"said": True, "failing": bool(val(nvme, "SmartCriticalWarning", [])), "hours": int(val(nvme, "SmartPowerOnHours")), "temp": round(val(nvme, "SmartTemperature") - 273.15) if val(nvme, "SmartTemperature") else None}
+                row = {"said": True, "failing": bool({*val(nvme, "SmartCriticalWarning", [])} - {"temperature"}), "hours": int(val(nvme, "SmartPowerOnHours")), "temp": round(val(nvme, "SmartTemperature") - 273.15) if val(nvme, "SmartTemperature") else None}
             drives[path] = row
         for o in objects.values():
             b = o.get("org.freedesktop.UDisks2.Block")
@@ -121,9 +122,29 @@ $v=@($parts | Where-Object { "$($_.DiskNumber)" -eq $d.DeviceId -and $_.DriveLet
 [pscustomobject]@{Id=$d.DeviceId;Name=$d.FriendlyName;Size=$d.Size;Kind=$d.CimInstanceProperties['MediaType'].Value;Bus="$($d.BusType)";Health=$d.CimInstanceProperties['HealthStatus'].Value;Wear=$r.Wear;Heat=$r.Temperature;Hours=$r.PowerOnHours;Bad=$r.ReadErrorsUncorrected;V=$v} }"""
 
 
+def nvme(page):
+    """What an NVMe disk says of itself in its page of health: the first byte is what worries it, and the heat (2) is not that it is dying."""
+    if len(page) < 512:
+        return {}
+    heat = int.from_bytes(page[1:3], "little") - 273
+    return {"failing": bool(page[0] & 0x3D), "Wear": page[5], "Heat": heat if 0 < heat < 150 else None, "Hours": int.from_bytes(page[128:136], "little")}
+
+
+def told(rows):
+    """Windows goes on calling an NVMe disk healthy while the disk warns that it is dying: each one is asked directly."""
+    out = []
+    for d in rows:
+        said = {}
+        for prop in (50, 49) if d.get("Bus") in ("NVMe", "RAID") else ():       # its own page of health (2) by the property of the disk, or by the one of its controller
+            with contextlib.suppress(OSError, ValueError, TypeError), win.device(rf"\\.\PhysicalDrive{int(d['Id'])}") as ask:
+                said = said or nvme(ask(0x2D1400, struct.pack("<12I", prop, 0, 3, 2, 2, 0, 40, 512, 0, 0, 0, 0) + bytes(512), 560)[48:])
+        out.append({**d, **{k: v for k, v in said.items() if v is not None}, "Health": 2 if said.get("failing") else d.get("Health")})
+    return out
+
+
 def _windows_disks():
     out, system = [], os.environ.get("SystemDrive", "C:")[0].upper()
-    for d in psj(WIN_DISKS, 90):
+    for d in told(psj(WIN_DISKS, 90)):
         parts = [{"id": v["L"], "at": v["L"] + ":\\", "label": v.get("Label") or "", "fs": str(v.get("Fs") or ""), "size": int(v.get("Size") or 0), "free": int(v.get("Free") or 0), "dirty": v.get("Health") not in ("Healthy", "", None)} for v in many(d.get("V"))]
         out.append(judge({"id": str(d["Id"]), "name": str(d["Name"] or "").strip(), "bus": d.get("Bus") or "", "size": int(d.get("Size") or 0), "ssd": d.get("Kind") == 4, "sure": d.get("Kind") in (3, 4), "usb": d.get("Bus") == "USB", "system": any(p["id"] == system for p in parts), "parts": parts,
                           "said": d.get("Health") in (0, 1, 2), "failing": d.get("Health") in (1, 2), "wear": d.get("Wear"), "temp": d.get("Heat") or None, "hours": d.get("Hours"), "media": d.get("Bad") if d.get("Kind") != 4 else None}))
@@ -338,7 +359,7 @@ def owners(d, spots):
                 inodes = sorted(set(re.findall(r"^\d+\s+(\d+)$", got, re.M)))
                 if inodes:
                     got = run(["debugfs", "-R", "ncheck " + " ".join(inodes), f"/dev/{p['id']}"], 600)[1]
-                    out |= {(p["at"] or "").rstrip("/") + m for m in re.findall(r"^\d+\s+(/.+)$", got, re.M)}
+                    out |= {(p["at"] or "").rstrip("/") + "/" + m for m in re.findall(r"^\d+\s+/+(.+)$", got, re.M)}
     return sorted(out)[:40]
 
 

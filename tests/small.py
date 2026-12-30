@@ -42,8 +42,8 @@ def program(wire, seed):
         os.write(wire[1], b"+")
 
 
-def fits(most=60):
-    """How many programs fit before one is killed or all of them together take more than 3 s to answer."""
+def fits(most=60, tell=lambda n, slow: None):
+    """How many programs fit before one is killed or all of them together take more than 3 s to answer. `tell` hears each one that fits: a PC with no room at all may never say more."""
     alive, slow = [], 0.0
     try:
         for n in range(most):
@@ -77,6 +77,7 @@ def fits(most=60):
                 slow = time.time() - t
             if slow > 3:
                 return n, slow, "slow"
+            tell(n + 1, slow)
         return most, slow, "enough"
     finally:
         for _, w, r in alive:

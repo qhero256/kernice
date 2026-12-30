@@ -101,7 +101,7 @@ def _windows_events():
     return out
 
 
-DISKS = """Get-PhysicalDisk | ForEach-Object { $r=$_ | Get-StorageReliabilityCounter; [pscustomobject]@{Name=$_.FriendlyName; Health=$_.CimInstanceProperties['HealthStatus'].Value; Wear=$r.Wear; Heat=$r.Temperature} }"""
+DISKS = """Get-PhysicalDisk | ForEach-Object { $r=$_ | Get-StorageReliabilityCounter; [pscustomobject]@{Id=$_.DeviceId; Name=$_.FriendlyName; Bus="$($_.BusType)"; Health=$_.CimInstanceProperties['HealthStatus'].Value; Wear=$r.Wear; Heat=$r.Temperature} }"""
 
 
 # ----------------------------------------------------------------------------------------------------------------------------- Linux
@@ -254,9 +254,9 @@ def _(ctx):
 
 @repair("disk", "windows", minutes=5)
 def _(ctx):
-    if any(d.get("Health") in (1, 2) for d in psj(DISKS, 60)):      # 1 is already «it says it is about to fail»
-        raise Refused("err.dying")       # a disk that is dying is copied, not worked
     import disks
+    if any(d.get("Health") in (1, 2) for d in disks.told(psj(DISKS, 60))):      # 1 is already «it says it is about to fail»
+        raise Refused("err.dying")       # a disk that is dying is copied, not worked
     letter = os.environ.get("SystemDrive", "C:")[0]
     said = disks.glance(letter)
     ctx.raw(said)
@@ -524,16 +524,19 @@ def _(_ctx):
 def disks():
     """The disks that say themselves they are failing."""
     if WIN:
-        return [{"name": d["Name"], "bad": d.get("Health") in (1, 2), "warn": (d.get("Wear") or 0) >= 90} for d in psj(DISKS, 60)]
+        import disks as them
+        return [{"name": d["Name"], "bad": d.get("Health") in (1, 2), "warn": (d.get("Wear") or 0) >= 90} for d in them.told(psj(DISKS, 60))]
     out = []
     if LINUX and tool("udisksctl"):
         text = run(["busctl", "--json=short", "call", "org.freedesktop.UDisks2", "/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"], 15)[1]
         with contextlib.suppress(ValueError, KeyError, IndexError):
             for o in json.loads(text)["data"][0].values():
-                ata, drive = o.get("org.freedesktop.UDisks2.Drive.Ata"), o.get("org.freedesktop.UDisks2.Drive")
+                ata, nvme, drive = (o.get("org.freedesktop.UDisks2." + n) for n in ("Drive.Ata", "NVMe.Controller", "Drive"))
                 if ata and drive:
                     sectors = int(ata["SmartNumBadSectors"]["data"])
                     out.append({"name": drive["Model"]["data"], "bad": bool(ata["SmartFailing"]["data"]) or sectors >= 500, "warn": sectors > 0, "sectors": max(0, sectors)})
+                elif nvme and drive:
+                    out.append({"name": drive["Model"]["data"], "bad": bool({*nvme["SmartCriticalWarning"]["data"]} - {"temperature"}), "warn": False})
     if MAC:
         with contextlib.suppress(ValueError):
             todo = [json.loads(run(["system_profiler", "SPSerialATADataType", "SPNVMeDataType", "-json"], 40)[1])]

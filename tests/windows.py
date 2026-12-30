@@ -27,8 +27,15 @@ def say(*a):
     text = " ".join(map(str, ("SMALL", *a)))
     with open(HERE / "said.txt", "a", encoding="utf-8") as f:
         f.write(text + "\n")
-    with open(r"\\.\COM1", "wb", 0) as f:
-        f.write((text + "\r\n").encode("ascii", "backslashreplace"))
+    for n in range(60):      # when Windows has just started, the port may not be there yet
+        try:
+            with open(r"\\.\COM1", "wb", 0) as f:
+                f.write((text + "\r\n").encode("ascii", "backslashreplace"))
+            return
+        except OSError:
+            if n == 59:
+                raise
+            time.sleep(1)
 
 
 def sh(*cmd, timeout=900):

@@ -158,6 +158,17 @@ class Undo(unittest.TestCase):
         known = {k for f in (ROOT / "app").glob("*.py") for k in re.findall(r'@(?:core\.)?undoes\("(\w+)"\)', f.read_text("utf-8"))}
         self.assertEqual(kinds - known, set())
 
+    def test_what_goes_back_only_when_the_pc_starts_again(self):
+        """Windows goes on using a driver that was taken out, and does not look at some adjustments, until then: whoever undoes it has to be told."""
+        import auto
+        for key, group, again in (("pagefile", "boost", True), ("ads", "boost", False), ("dr.done", "drivers", True), ("x", "mode", False)):
+            self.j.add(key, "none", {"at": key}, group)
+            with mock.patch.object(auto, "journal", lambda: core.Journal(self.j.path)):
+                got = auto._undo({"ids": [r["id"] for r in self.j.all()]})
+            self.assertEqual((key, got["undone"], got["restart"]), (key, 1, again))
+        text = (ROOT / "app" / "tweaks.py").read_text("utf-8")
+        self.assertEqual(set(re.findall(r'^@tweak\("(\w+)".*restart=True', text, re.M)), core.AT_START)
+
     def test_the_map_of_modules_is_the_real_one(self):
         """An action or a way back that is not in the map of core.py would not be found: it is loaded only when it is asked for."""
         for name, here in (("action", core.ACTIONS_IN), ("undoes", core.UNDO_IN)):
@@ -380,6 +391,19 @@ class Old(unittest.TestCase):
                 seen |= names
 
 
+class Excused(unittest.TestCase):
+    def test_what_windows_changes_by_itself_is_not_ours(self):
+        """The test that turns Windows off and on again forgives these places. If Kernice ever writes in one of them, nobody would see that it does not go back."""
+        excuse = re.search(r"^STARTS = .*?\)$", (ROOT / "tests" / "parts.py").read_text(encoding="utf-8"), re.M | re.S)[0]
+        app = "\n".join(f.read_text(encoding="utf-8") for f in (ROOT / "app").glob("*.py")).lower()
+        for name in ("StartOverride", "ClipSVC", "LastBootShutdown", "DirtyShutdown", "IntegrityServices", "Wosc", "VFUProvider", "Gather", "mssmbios", "LsaPid", "VolatileNotifications",
+                     "DeviceGuard", "Winresume", "ProductPolicy", "POSTTime", "rdyboost", "EventThrottleState", "BitBucket"):
+            self.assertIn(name, excuse)
+            self.assertNotIn(name.lower(), app)
+        self.assertIn("LogonUI", excuse)      # it is also a program, one that is never closed, and app/ does name it: only its place in the registry is looked for
+        self.assertNotIn(r"authentication\logonui", app)
+
+
 class Asking(unittest.TestCase):
     def orders(self):
         """Every order of PowerShell that is written in app/, with the file it is in."""
@@ -476,6 +500,8 @@ class Parcels(unittest.TestCase):
             return 0, "".join(f"ii  {n} {'i386' if n == 'far' else 'amd64'}\n" for n in sorted(self.here)) + "rc  gone amd64\n"
         names = [n for n in cmd[1:] if n in ("scan", "other", "libscan", "libold", "base", "broken")]
         self.asked.append((cmd[-1], "-s" in cmd))
+        if "-d" in cmd:
+            return 0, ""        # it only downloads
         if "install" in cmd:
             new = {x for n in names for x in (n, *self.needs.get(n, ()))} - self.here
             self.here |= new | {"kernel-of-another"}        # the updates of the system were at it too
@@ -587,6 +613,13 @@ class Rules(unittest.TestCase):
         self.assertEqual((waits[0], waits[-1]), (480, 4 * 3600))
         auto.learn(m, 50, 100)
         self.assertEqual(m["wait"], 240)
+
+    def test_the_mac_that_already_asks_is_left_alone(self):
+        """Measured: with macOS already short of memory, asking for it again only made programs take longer to open."""
+        did, rule = [], {"id": "ram", "when": "ram", "value": 15, "do": "squeeze"}
+        for level, times in (("4", 0), ("2", 0), ("1", 1), ("sysctl: unknown oid", 2)):
+            with mock.patch.multiple(auto.memory, MAC=True, run=lambda *_a, _l=level, **_k: (0, _l + "\n"), squeeze=lambda *_a: did.append(1) or {"freed": 5}):
+                self.assertEqual((auto._do(rule, {}, {}), len(did)), (0 if level in ("4", "2") else 5, times))
 
     def test_first_look_starts_nothing(self):
         did, was = [], auto._do

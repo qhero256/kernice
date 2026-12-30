@@ -293,6 +293,11 @@ def squeeze_windows(ctx):
     win.memory_list(5)
 
 
+def mac_asks():
+    """macOS is already telling the programs that memory runs short (1 is all well, 2 a warning, 4 critical)."""
+    return MAC and run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], 5)[1].strip() in ("2", "4")
+
+
 def squeeze_mac():
     """For five seconds the system asks every program to give back what it can do without, as when memory runs short. None is closed.
     `purge` is not used: measured, it frees nothing of what is in use and throws away the files at hand, so what is opened next takes longer."""

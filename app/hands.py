@@ -296,11 +296,12 @@ def _windows(what):
 
 
 def _flags(what, old, on, locked):
-    """The numbers to give to Windows. The keypad has to move the pointer as it is now, with «Num Lock» on or off (0x80)."""
+    """The numbers to give to Windows. The keypad has to move the pointer as it is now, with «Num Lock» on or off (0x80: only with it off. Its guide says
+    the opposite; seen in Windows 11 and 10, without 0x80 it is with it on, which is what its Settings say for the 62 it comes with)."""
     flags = old[1] & 0xFFFF
     flags = flags | 1 | 2 | 0x20 * (what == "mouse") if on else flags & ~1
     if what == "mouse" and on:
-        flags = flags | 0x80 if locked else flags & ~0x80
+        flags = flags & ~0x80 if locked else flags | 0x80
     return [old[0], flags, *old[2:]]
 
 

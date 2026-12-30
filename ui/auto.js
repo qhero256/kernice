@@ -108,11 +108,12 @@ PAGES.back = (main) => {
       if (!await ask({ title: t("back.all"), body: [t("un.what"), t("back.not")], yes: t("back.go") })) return;
       const r = await job("restore", { remove: most.checked });
       await load();
-      place.prepend(note(t("un.done", { n: r.undone }), "good"), failures((r.failed || []).map((f) => ({ name: called(f), key: f.why, a: f.a, why: f.why })), (f) => f.name) || "");
+      place.prepend(note(t("un.done", { n: r.undone }), "good"), r.restart ? restartNote() : "", failures((r.failed || []).map((f) => ({ name: called(f), key: f.why, a: f.a, why: f.why })), (f) => f.name) || "");
     };
     const one = (r) => line(called(r), [t(`hi.${r.group}`), day(r.t, true), r.size ? size(r.size) : "", r.days !== undefined ? t("back.days", { n: r.days }) : ""].filter(Boolean).join(" · "), btn(t("back.one"), async () => {
       const x = await job("undo", { ids: r.ids });
       if (x.failed && x.failed.length) toast(t("err.undo", { n: x.failed.length }), true);
+      else if (x.restart) toast(t("ui.restart"));
       load();
     }, "small act"));
     const bye = async () => {

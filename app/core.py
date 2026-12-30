@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-NAME, VERSION, REPO = "Kernice", "1.0.0", "qhero256/kernice"
+NAME, VERSION, REPO = "Kernice", "1.0.1", "qhero256/kernice"
 DONATE_URL = "https://www.paypal.com/donate/?hosted_button_id=JKCLBWLEKAQ88"
 OS = "windows" if os.name == "nt" else "mac" if sys.platform == "darwin" else "linux"
 WIN, MAC, LINUX = OS == "windows", OS == "mac", OS == "linux"
@@ -434,12 +434,16 @@ def _undoer(kind):
     return UNDO[kind]
 
 
+AT_START = {"pagefile", "svchost"}       # the adjustments that Windows only looks at when it starts: to put them, and to take them back
+
+
 class Journal:
     """What Kernice changed, with what was there before. The administrator has one and each user another."""
 
     def __init__(self, path):
         self.path = Path(path)
         self.twin = self.path.with_suffix(".bak")       # the same again: a disk that is failing may lose one of them
+        self.again = False      # whether something of what went back needs the PC to be restarted
 
     def rows(self):
         """What is written. If it cannot be read, nothing is done: it would be written over, and with it the way back."""
@@ -460,6 +464,12 @@ class Journal:
 
     def _write(self, rows):
         save(self.path, rows)
+        with contextlib.suppress(OSError):      # its new name too: some disks (btrfs) would keep what is done after this and, with a power cut, lose this
+            fd = os.open(self.path if WIN else self.path.parent, os.O_RDWR if WIN else os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         with contextlib.suppress(OSError):
             save(self.twin, rows, False)
 
@@ -531,6 +541,7 @@ class Journal:
                     self.change(over["id"], (_under_file if r["kind"] == "file" else _under)(r["data"], over["data"]))
                 else:
                     _undoer(r["kind"])(r["data"])
+                self.again |= r["group"] == "drivers" or r["key"] in AT_START
                 done.append(r["key"])
                 self.drop(r["id"])
             except Refused as e:
@@ -738,7 +749,7 @@ class Ctx:
     """What a job tells while it works."""
 
     def __init__(self, sink, stop=None):
-        self.sink, self.stop = sink, stop or threading.Event()
+        self.sink, self.stop, self.got = sink, stop or threading.Event(), {}      # got: what the first part gave, for the second one
 
     def say(self, key, **a):
         self.sink({"k": key, "a": a})
@@ -793,7 +804,7 @@ def perform(name, args, ctx):
     a = door(name)
     if a.get("check"):
         a["check"](args)
-    out = {}
+    out = ctx.got = {}
     for side in (("root", "user") if a["first"] == "root" else ("user", "root")):
         f = a.get(side)
         if not f:
@@ -801,6 +812,8 @@ def perform(name, args, ctx):
         need = a.get("need")
         if side == "root" and need and not need(args):
             continue
+        if side == "root" and is_admin() and name != "gamemode":
+            leftovers()       # who writes the orders as administrator does not go through the other door
         got = f(ctx, args) if side == "user" or is_admin() else as_root(name, args, ctx)
         for k, v in (got or {}).items():
             out[k] = out[k] + v if isinstance(v, (int, float, list)) and type(out.get(k)) is type(v) else v

@@ -21,7 +21,7 @@ import clean
 import core
 import machine
 import memory
-from core import APP, INSTALLED, LANGS, LINUX, MAC, ROOT_DIR, STATE, USER, WIN, Ctx, Journal, Refused, action, checks, is_admin, journal, language, load, lock, needs_root, ok, ps, run, save, text, tool, who
+from core import APP, INSTALLED, LANGS, LINUX, MAC, ROOT_DIR, STATE, USER, WIN, Ctx, Journal, Refused, action, checks, is_admin, journal, language, load, lock, needs_root, ok, ps, read, run, save, text, tool, who
 
 MIN, HOUR, DAY = 60, 3600, 86400
 EVERY = 2 * MIN
@@ -432,8 +432,7 @@ def _chores(side, mem, data, t):
     is in the network. Each one looks at a small file first, and does nothing if it was never asked for."""
     from disks import boot_id
     lang, here = data.get("lang", "en"), boot_id()
-    new, hour = mem.get("boot") != here, t - mem.get("hour", 0) >= HOUR - MIN
-    mem["boot"] = here
+    hour = t - mem.get("hour", 0) >= HOUR - MIN
     if hour:
         mem["hour"] = t
 
@@ -446,6 +445,13 @@ def _chores(side, mem, data, t):
             said(mem, "chores", "err.failed", why=f"{type(e).__name__}: {e}"[:160])
             return None
     core.leftovers(one)
+    early = False
+    if WIN and side == "root":       # it can come back from the disk («fast startup») or from sleep, and for Windows it is still the same start
+        import clock
+        import win
+        woke = (one(win.asleep) or (0, 0))[1]
+        here, early = f"{here}.{woke:.0f}", woke > 0 and clock.uptime() - woke < 300        # the first minutes, Windows may not have written how it came back
+    new, mem["boot"] = early or mem.get("boot") != here, here
     if side == "root":
         mem["least"] = min(mem.get("least") or 1 << 60, memory.usage()["used"])
         if new or hour:
@@ -520,7 +526,9 @@ def root_busy():
     """A game started from Kernice is being played: that one is in charge."""
     f = STATE / "game.on"
     with contextlib.suppress(OSError):
-        return time.time() - f.stat().st_mtime < 30
+        if time.time() - f.stat().st_mtime < 30:
+            from disks import boot_id
+            return read(f) == boot_id()       # a PC that starts again in twenty seconds: that game is over. The light can also leave it empty
     return False
 
 
@@ -538,6 +546,8 @@ def _do(r, mem, data):
     """An order that is done once. Gives the bytes it won."""
     quiet, lang = Ctx(lambda e: None), data.get("lang", "en")
     if r["do"] == "squeeze":
+        if memory.mac_asks():
+            return 0        # saying it again frees nothing, and what is being opened takes longer: Safari, 48 s instead of 38 (measured, 1.5 GB)
         got = memory.squeeze(quiet, {})
         said(mem, r["id"], "au.squeezed", size=got["freed"])
         return got["freed"]
@@ -681,7 +691,7 @@ def _undo(args):
     done, failed = j.undo(ids=ids) if ids else ([], [])
     for group in was - {r["group"] for r in j.rows()}:
         _forget(f"{group}.json" for group in {group} & {"mode", "battery"})     # nothing of it is left: it is not put again by itself
-    return {"undone": len(done), "failed": failed}
+    return {"undone": len(done), "failed": failed, "restart": j.again}
 
 
 @action("undo", "root")
@@ -724,7 +734,7 @@ def _restore(ctx, args):
         done, failed = done + a, failed + b
         ctx.bar((n + 1) / len(rows))
     _forget()
-    return {"undone": len(done), "failed": failed}
+    return {"undone": len(done), "failed": failed, "restart": j.again}
 
 
 @action("restore", "root")

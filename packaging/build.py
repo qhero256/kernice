@@ -111,7 +111,7 @@ def linux(to, prefix):
 
 
 # Python writes nothing in the system by itself: what is compiled is made once here (half the memory at every start) and leaves with the rest.
-READY = "/usr/bin/python3 -m compileall -q /opt/kernice/app >/dev/null 2>&1 || true"
+READY = "/usr/bin/python3 -m compileall -q /opt/kernice/app >/dev/null 2>&1 || true; [ ! -f /var/lib/kernice/boot.json ] || /usr/bin/python3 -I -B /opt/kernice/app/kernice.py ready || true"
 LEAVE = "[ -f /opt/kernice/app/kernice.py ] && /usr/bin/python3 -I -B /opt/kernice/app/kernice.py farewell || true"
 CLEAN = 'find /opt/kernice/app -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true'
 
@@ -136,7 +136,7 @@ Description: {WHAT}
 """)
     put(tmp / "DEBIAN/postinst", f"#!/bin/sh\nset -e\n[ \"$1\" = configure ] || exit 0\n{READY}\n", 0o755)
     put(tmp / "DEBIAN/prerm", f"#!/bin/sh\nif [ \"$1\" = remove ]; then\n  {LEAVE}\nfi\n{CLEAN}\n", 0o755)
-    put(tmp / "DEBIAN/postrm", '#!/bin/sh\nif [ "$1" = purge ] && [ ! -e /var/lib/kernice/keep ]; then rm -rf /var/lib/kernice; fi\ncase "$1" in remove|purge) rm -f /opt/kernice/came /opt/kernice/made ;; esac\nrmdir /opt/kernice 2>/dev/null || true\n', 0o755)
+    put(tmp / "DEBIAN/postrm", '#!/bin/sh\ncase "$1" in remove|purge) rm -f /opt/kernice/came /opt/kernice/made; [ -e /var/lib/kernice/keep ] || rm -rf /var/lib/kernice ;; esac\nrmdir /opt/kernice 2>/dev/null || true\n', 0o755)
     subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "--build", str(tmp), str(DIST / f"kernice_{V}_all.deb")], check=True)
 
 
@@ -184,7 +184,8 @@ def tar(tmp):
     """For the Linux without .deb or .rpm: the same files and the script that puts them in their place."""
     top = tmp / f"kernice-{V}"
     linux(top / "tree", "/usr/local")
-    shutil.copy(ROOT / "install.sh", top / "install.sh")
+    for name in ("install.sh", "uninstall.sh"):
+        shutil.copy(ROOT / name, top / name)
     even(top)
 
     def plain(i):

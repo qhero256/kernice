@@ -41,7 +41,7 @@ def here():
             r = min(json.loads(run(["ip", "-j", "-4", "route", "show", "default"], 5)[1] or "[]"), key=lambda r: r.get("metric", 0))
             out = {"dev": r["dev"], "gate": r.get("gateway", "")}
             a = next(x for x in json.loads(run(["ip", "-j", "-4", "addr", "show", "dev", r["dev"]], 5)[1])[0]["addr_info"] if x.get("scope") == "global")
-            out.update(ip=r.get("prefsrc") or a["local"], prefix=a["prefixlen"], wifi=os.path.isdir(f"/sys/class/net/{r['dev']}/wireless"), virtual=not os.path.exists(f"/sys/class/net/{r['dev']}/device"))
+            out.update(ip=r.get("prefsrc") or a["local"], prefix=a["prefixlen"], wifi=any(os.path.exists(f"/sys/class/net/{r['dev']}/{x}") for x in ("wireless", "phy80211")), virtual=not os.path.exists(f"/sys/class/net/{r['dev']}/device"))
             out["dns"] = _linux_dns(r["dev"])
     elif WIN:
         rows = psj("Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1 | ForEach-Object { $a=Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 | Select-Object -First 1;"
@@ -459,6 +459,8 @@ def _unset(d):
         if code:
             raise OSError(text.strip()[-160:] or "nmcli")
         run(["nmcli", "device", "reapply", d["dev"]], 30)
+        if d["field"].endswith(".powersave"):
+            run(["iw", "dev", d["dev"], "set", "power_save", "on"], 10)     # it was sleeping, or it would not have been touched: not only from the next time it connects
 
 
 def _tuning():
