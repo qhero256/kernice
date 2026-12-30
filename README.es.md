@@ -264,20 +264,3 @@ al proyecto.
 
 [GPL-3.0-or-later](LICENSE) con [términos adicionales](LEGAL.es.md): puedes usarlo, estudiarlo, compartirlo y cambiarlo, manteniendo el
 crédito a **Qhero** ([qhero.net](https://qhero.net)). Sin garantía.
-</content>
-</invoke>
-<invoke name="Bash">
-<parameter name="command">python3 - <<'E'
-import json,re
-d=json.load(open("ui/lang/es.json")); e=json.load(open("ui/lang/en.json"))
-# every label the READMEs name has to exist as such in the app
-for f,L in (("README.es.md",d),("README.md",e)):
-    v={x.strip() for x in L.values()}
-    s=open(f).read()
-    part=s[s.index("## 🖱️"):s.index("## 📏")]
-    for m in sorted({*re.findall(r"\*\*([^*|]+)\*\*",part),*re.findall(r"(?<!\*)\*([^*|\n]+)\*(?!\*)",part)}):
-        for x in re.split(r" → ",m):
-            if x not in v: print(f,"not in the app:",x)
-E
-grep -n "700" app/*.py | grep -i "mb\|mem" | head -4 | cut -c1-180; grep -n "def restore\|def farewell\|leaves no\|quarantine" app/cli.py | head -5
-sed -n '/^def _keep_rules/,/^$/p' app/cli.py | head -5; ls /dev/shm/tmp-kernice/ci | tail -5

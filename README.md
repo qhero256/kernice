@@ -266,7 +266,3 @@ Found a failure? Open an [*Issue*](../../issues). A security problem? Read [SECU
 
 [GPL-3.0-or-later](LICENSE) with [additional terms](LEGAL.md): you can use it, study it, share it and change it, keeping the credit to
 **Qhero** ([qhero.net](https://qhero.net)). No warranty.
-</content>
-</invoke>
-<invoke name="Bash">
-<parameter name="command">grep -n "def remove\b" -A14 app/cli.py | cut -c1-180 | head -30; grep -n "no uninstall\|software cent" -ri packaging | head -3; ls -la dist/ 2>/dev/null | awk '{print $5,$9}'; ls /dev/shm/tmp-kernice/tr/out | grep -c ja; grep -n "is_admin\|under 700\|700" app/kernice.py | head -5 | cut -c1-200; gh run view 52537015822 -R qhero256/kernice 2>&1 | grep -E "^(\*) " | cut -c1-110; date +%H:%M
