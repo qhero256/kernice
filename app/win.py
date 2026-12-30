@@ -253,6 +253,16 @@ def drop_tree(path, view=winreg.KEY_WOW64_64KEY):
         winreg.DeleteKeyEx(hive, sub, view)
 
 
+def flush():
+    """The registry goes to the disk now. By itself it waits a little, and what was still waiting is lost if the light goes out."""
+    import core
+    for at in [*(f"HKLM\\{n}" for n in ("SYSTEM", "SOFTWARE", "DRIVERS", "BCD00000000")), *(f"HKU\\{n}" for n in subkeys("HKU"))] if core.is_admin() else ["HKCU", r"HKCU\Software\Classes"]:
+        hive, sub = split(at)
+        with contextlib.suppress(OSError):
+            with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
+                winreg.FlushKey(k)
+
+
 def _new(path):
     """The first folder of the registry on the way to `path` that is not there yet, or None."""
     hive, sub = split(path)

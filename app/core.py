@@ -437,6 +437,25 @@ def _undoer(kind):
 AT_START = {"pagefile", "svchost"}       # the adjustments that Windows only looks at when it starts: to put them, and to take them back
 
 
+def settled(near):
+    """What was just put back is on the disk, and not on its way there: the system takes its time to write it. If the light goes out when its note
+    is already gone, the change would be there again and nobody would know."""
+    if WIN:
+        import win
+        return win.flush()
+    if LINUX:       # only the disks that matter: waiting for all of them would hang with one that does not answer
+        run(["sync", "-f", *(["/etc"] if is_admin() else []), str(near)], 120)
+    else:
+        import fcntl
+        with contextlib.suppress(OSError, AttributeError):
+            fd = os.open(near, os.O_RDONLY)
+            try:
+                fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            finally:
+                os.close(fd)
+    return None
+
+
 class Journal:
     """What Kernice changed, with what was there before. The administrator has one and each user another."""
 
@@ -495,6 +514,7 @@ class Journal:
             return rows[-1]["id"]
 
     def drop(self, rid):
+        settled(self.path.parent)
         with lock("undo"):
             self._write([r for r in self.rows() if r["id"] != rid])
 

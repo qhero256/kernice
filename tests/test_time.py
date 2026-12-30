@@ -438,7 +438,7 @@ class Starting(unittest.TestCase):
         def run(cmd, *_a, **_k):
             did.append(cmd)
             return 0, says if cmd[1] == "-g" else ""
-        with mock.patch.object(tweaks, "run", run), mock.patch.object(core, "run", run):
+        with mock.patch.object(tweaks, "run", run), mock.patch.object(core, "run", run), mock.patch.object(core, "settled"):
             self.assertTrue(tweaks.pmset("nap", "mode", [("powermode", "2"), ("lowpowermode", "0")]))
             self.assertEqual(did[1:], [["pmset", "-b", "lowpowermode", "0"]])          # plugged in it was already so
             del did[:]

@@ -77,6 +77,14 @@ def ours(photo, box):
     return sum(any(max(abs(p - q) for p, q in zip(dot, c)) < 14 for c in OURS) for dot in Image.open(photo).convert("RGB").crop(box).getdata())
 
 
+def middle(photo, box):
+    """The middle of our icon in this box: another one may have come in beside it at the same time."""
+    from PIL import Image
+    im = Image.open(photo).convert("RGB")
+    dots = [(x, y) for x in range(box[0], min(box[2], im.width)) for y in range(box[1], min(box[3], im.height)) if any(max(abs(p - q) for p, q in zip(im.getpixel((x, y)), c)) < 14 for c in OURS)]
+    return tuple(sorted(d[n] for d in dots)[len(dots) // 2] for n in (0, 1))
+
+
 def read(part, how):
     """The words of a piece of a photo and where they are, as a person would read them."""
     from PIL import Image, ImageOps, ImageStat
@@ -183,8 +191,7 @@ def icon(desk):
     print("  what changed on the screen:", differs(without, again)[:8], "· with the colour of the icon:", boxes, "·", ours(with_, boxes[0]) if boxes else 0, flush=True)
     if not right("the icon is drawn", boxes):
         return None
-    b = max(boxes, key=lambda b: ours(again, b))
-    return (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
+    return middle(again, max(boxes, key=lambda b: ours(again, b)))
 
 
 def press(x, y, button=1):

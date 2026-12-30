@@ -72,6 +72,9 @@ class Win(types.ModuleType):
     def desktop(self):
         return self.sid
 
+    def flush(self):
+        pass
+
     def processes(self):
         return [(os.getpid(), 1, "python.exe", "", 0, 1), (4242, 1, "pythonw.exe", "", 0, 1)]
 

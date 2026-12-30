@@ -34,7 +34,10 @@ GEAR = [
     {"step": "boost-1", "cut": True}, {"step": "boost_after"},
     {"step": "boost-12", "cut": True}, {"step": "boost_after"},
     {"step": "boost-20", "cut": True}, {"step": "boost_after"},
+    {"step": "back-3", "cut": True}, {"step": "boost_after"},
     {"step": "back-8", "cut": True}, {"step": "boost_after"},
+    {"step": "back-14", "cut": True}, {"step": "boost_after"},
+    {"step": "waits", "cut": True}, {"step": "waits_after"},
     {"step": "nvme", "nvme": 4}, {"step": "nvme_hot", "nvme": 2},
     {"step": "liar", "liar": True},
     {"step": "hands", "sound": True, "usb": True},
@@ -293,10 +296,10 @@ def picture():
 
 # What Windows writes by itself each time that it starts, or after the light goes out: how many times it has, the drivers of disks that this PC does not
 # need (StartOverride), how far its searcher has read, how long the board took (POSTTime), what it reads ahead when it starts (rdyboost), that its bin
-# was looked at, and how long nobody touched it before coming in (LogonUI). Kernice touches none of it: `test_app.py` looks for these names in it.
+# was looked at, how long nobody touched it before coming in (LogonUI), how its first drawing fades (BGFX), and a number of its own that is another each time (7746D80F). Kernice touches none of it: `test_app.py` looks for these names in it.
 STARTS = re.compile(r"\\StartOverride\||\\ClipSVC\\Parameters\|LastHw|\\Control\|(LastBootShutdown|DirtyShutdownCount)$|\|DirtyShutdownTime$|\\IntegrityServices\||\\Wosc\\|\\VFUProvider\||"
                     r"\\Windows Search\\Gather\\|\\mssmbios\\Data\||\\Lsa\|LsaPid$|\\VolatileNotifications\||\\DeviceGuard\\Scenarios\\\w+\\Status\||\\Winresume\|ResumeContext$|\\ProductOptions\|ProductPolicy$|"
-                    r"\\Session Manager\\Power\|POSTTime$|\\rdyboost\\Parameters\|(ReadyBootPlanAge|EffectivePends)$|\\Windows Search\\Tracing\\EventThrottleState\||\\Explorer\\BitBucket(\|LastEnum)?( |$)|\\LogonUI\|IdleTime$")
+                    r"\\Session Manager\\Power\|POSTTime$|\\rdyboost\\Parameters\|(ReadyBootPlanAge|EffectivePends)$|\\Windows Search\\Tracing\\EventThrottleState\||\\Explorer\\BitBucket(\|LastEnum)?( |$)|\\LogonUI\|IdleTime$|\\Control\\BGFX\||\\Control\\\{7746D80F-97E0-4E26-9543-26B41FC22F79\}\\")
 
 
 def compared(name):
@@ -577,6 +580,31 @@ def boost_after():
     do("restore")
     right("no change is left written", not journal())
     compared("after the light went out")
+
+
+WAITS = r"HKLM\SYSTEM\kernice-test"
+
+
+def waits():
+    """Is what goes back to the registry there when its note goes, if the light goes out at that moment? And without asking Windows to write it?"""
+    ask(f"""import core, win
+from pathlib import Path
+for n in ('asked', 'alone'):
+    win.put({WAITS!r}, n, 1, 4)
+win.flush()
+j = core.Journal(Path({str(HERE / "waits.json")!r}))
+j.add('x', 'reg', {{'at': 'x', 'path': {WAITS!r}, 'name': 'asked', 'old': 0, 'type': 4, 'new': 1}})
+j.undo()
+win.put({WAITS!r}, 'alone', 0, 4)
+out = 1""")
+    return cut()
+
+
+def waits_after():
+    got, note = ask(f"import win\nout = [win.get({WAITS!r}, n) for n in ('asked', 'alone')]"), json.loads((HERE / "waits.json").read_text("utf-8"))
+    say(f"WAITS: asked {got[0]}, without asking {got[1]} (0 is that it went back), notes left {len(note)}")
+    right("what went back to the registry is there, and its note is not", got[0] == 0 and not note)
+    sh("reg", "delete", WAITS, "/f")
 
 
 # ------------------------------------------------------------------------------------------------------------------------------- disks

@@ -20,7 +20,8 @@ button leaves the PC as it was.
   take out memory. A Debian without a desktop and without a reserve on the disk now works from 128 MB (it needed 192 without Kernice).
 - **Linux with a reserve on the disk:** in 1.0.0, a PC with very little memory could hold fewer programs with Kernice than without it. Not any
   more: in our tests it now holds as many or more, and each new version is checked for it before it comes out.
-- **If the power goes out** in the middle of a job or of a game, everything is put right the next time.
+- **If the power goes out** in the middle of a job or of a game, everything is put right the next time. In 1.0.0, if it went out just while
+  Kernice was putting your settings back, one of them could stay changed. Not any more.
 - **The clock** is set right after a dead battery on the board even without internet (after 9 hours turned off it was about 1 hour out at
   most in our tests, and it is corrected when the internet comes back). On Windows, also after hibernating or after its “fast startup”.
 - **Batteries** that forget their charge limit are told again. On Windows, wear, charge cycles and watts are now shown too.
@@ -49,7 +50,8 @@ el PC como estaba. El archivo de cada sistema es el de la tabla de arriba.
   poner o quitar memoria. Un Debian sin escritorio y sin reserva en el disco funciona ahora desde 128 MB (sin Kernice necesitaba 192).
 - **Linux con reserva en el disco:** en la 1.0.0, en un equipo con muy poca memoria podían caber menos programas con Kernice que sin él. Ya no:
   en nuestras pruebas caben los mismos o más, y se comprueba antes de publicar cada versión.
-- **Si se va la luz** en mitad de un trabajo o de un juego, todo se arregla la próxima vez.
+- **Si se va la luz** en mitad de un trabajo o de un juego, todo se arregla la próxima vez. En la 1.0.0, si se iba justo mientras Kernice
+  devolvía tus ajustes, alguno podía quedarse cambiado. Ya no.
 - **La hora** se corrige tras gastarse la pila de la placa incluso sin internet (tras 9 horas apagado se desvió 1 hora más o menos, como
   mucho, en nuestras pruebas, y se corrige del todo cuando vuelve internet). En Windows, también tras hibernar o con su «inicio rápido».
 - **Las baterías** que olvidan su límite de carga lo reciben otra vez. En Windows ya se ven también el desgaste, los ciclos y los vatios.

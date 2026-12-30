@@ -155,6 +155,33 @@ class Journal(unittest.TestCase):
             core.set_file("t", f, "new")
         self.assertEqual((f.read_text(), self.j.path.read_text(), self.j.all()), ("old", "[{half", []))
 
+    def test_the_note_goes_when_what_went_back_is_on_the_disk(self):
+        """A light that goes out in between must find the note there: without it, the change would come back and stay."""
+        f, saw = put(self.d / "conf", "old"), []
+        core.set_file("t", f, "new")
+        with mock.patch.object(core, "settled", lambda near: saw.append((f.read_text(), len(self.j.all()), Path(near)))):
+            self.assertEqual(self.j.undo(), (["t"], []))
+        self.assertEqual((saw, self.j.all()), ([("old", 1, self.j.path.parent)], []))
+
+    @unittest.skipUnless(core.LINUX, "Linux only")
+    def test_only_the_disks_that_matter_are_waited_for(self):
+        for admin, places in ((True, ["/etc", str(self.d)]), (False, [str(self.d)])):
+            with mock.patch.object(core, "is_admin", lambda admin=admin: admin), mock.patch.object(core, "run", return_value=(0, "")) as ran:
+                core.settled(self.d)
+            self.assertEqual(ran.call_args[0][0], ["sync", "-f", *places])
+        self.assertEqual(core.run(["sync", "-f", str(self.d)], 60)[0], 0)
+
+    @unittest.skipUnless(core.WIN, "Windows only")
+    def test_the_registry_is_told_to_go_to_the_disk(self):
+        import win
+        done, real = [], win.winreg.FlushKey
+        with mock.patch.object(win.winreg, "FlushKey", lambda k: done.append(real(k))):
+            for admin in {False, core.is_admin()}:
+                done.clear()
+                with mock.patch.object(core, "is_admin", lambda admin=admin: admin):
+                    core.settled(self.d)
+                self.assertGreaterEqual(len(done), 2 + admin)       # those of the person; or SYSTEM, SOFTWARE and at least one more
+
     def test_the_first_change_can_go_back_before_the_second(self):
         f = put(self.d / "conf", "one\ntwo\nthree\n")
         core.set_file("a", f, "ONE\ntwo\nthree\n", "boost")

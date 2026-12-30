@@ -28,6 +28,7 @@ PLAN = [
     {"step": "boost 1", "cut": True}, {"step": "boost_after"},
     {"step": "boost 6", "cut": True}, {"step": "boost_after"},
     {"step": "boost 18", "cut": True}, {"step": "boost_after"},
+    {"step": "back 3", "cut": True}, {"step": "boost_after"},
     {"step": "back 8", "cut": True}, {"step": "boost_after"},
     {"step": "names", "cut": True}, {"step": "names_after"},
     {"step": "nvme", "nvme": 4}, {"step": "nvme_hot", "nvme": 2},
@@ -296,19 +297,27 @@ def names():
     os.makedirs("/data", exist_ok=True)
     must("mount", f"/dev/{disk}", "/data")
     (ROOT / "disk").write_text(disk)
+    os.makedirs("/data/back")
     for d in ("new", "old"):
         os.makedirs(f"/data/{d}")
         Path(f"/data/{d}/undo.json").write_text("[]")
+    for f in ("back_new", "back_old"):
+        Path(f"/data/{f}").write_text("changed")
     must("sync")
     ask("""import os, core
 from pathlib import Path
 def change(p):
     with open(p, 'w') as f:
         f.write('changed'); f.flush(); os.fsync(f.fileno())
+j = core.Journal(Path('/data/back/undo.json'))
+j.add('y', 'file', {'at': '/data/back_new', 'old': None, 'new': core.summary('changed')})
+j.undo()
 core.Journal(Path('/data/new/undo.json')).add('x', 'cmd', {'at': 'x'})
 change('/data/change_new')
 core.save(Path('/data/old/undo.json'), [{'id': '1'}])
 change('/data/change_old')
+os.unlink('/data/back_old')
+core.save(Path('/data/back/old.json'), [])
 out = 1""")
     return cut()
 
@@ -317,6 +326,8 @@ def names_after():
     must("mount", f"/dev/{(ROOT / 'disk').read_text()}", "/data")
     for d in ("old", "new"):
         say(f"NAMES {d}: the change {os.path.exists(f'/data/change_{d}')}, the note {Path(f'/data/{d}/undo.json').read_text() != '[]'}")
+    say(f"NAMES back: what was made is still there: {os.path.exists('/data/back_new')}, without waiting for the disk: {os.path.exists('/data/back_old')}")
+    right("what went back is there when its note goes", not os.path.exists("/data/back_new") and Path("/data/back/undo.json").read_text() == "[]")
     right("the change is there, and its note too", os.path.exists("/data/change_new") and Path("/data/new/undo.json").read_text() != "[]")
 
 

@@ -84,7 +84,7 @@ def answers(module, table, calls=None):
         text = " ".join(map(str, cmd))
         best = max((k for k in table if text.startswith(k)), key=len, default=None)
         return table[best] if best is not None else (127, "")
-    with mock.patch.object(core, "run", run), mock.patch.object(core, "ok", lambda *a, **k: run(*a, **k)[0] == 0), mock.patch.object(module, "run", run), \
+    with mock.patch.object(core, "settled"), mock.patch.object(core, "run", run), mock.patch.object(core, "ok", lambda *a, **k: run(*a, **k)[0] == 0), mock.patch.object(module, "run", run), \
             mock.patch.object(module, "ok", lambda *a, **k: run(*a, **k)[0] == 0, create=True):
         yield
 

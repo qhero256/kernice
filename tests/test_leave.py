@@ -94,7 +94,7 @@ class Undo(Case):
             core.save(core.journal().path, [])
             core.journal().add("t.x", "many", {"at": "x", "back": [["a"], ["b"]], **({"may_fail": True} if may else {})}, "boost")
             asked = []
-            with mock.patch.object(core, "run", lambda c, *_a, k=code, **_k: asked.append(c) or (k if c == ["a"] else 0, "no")):
+            with mock.patch.object(core, "settled"), mock.patch.object(core, "run", lambda c, *_a, k=code, **_k: asked.append(c) or (k if c == ["a"] else 0, "no")):
                 core.journal().undo()
             self.assertEqual((len(core.journal().rows()), asked), (left, [["a"], ["b"]]))
 

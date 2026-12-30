@@ -397,7 +397,7 @@ class Excused(unittest.TestCase):
         excuse = re.search(r"^STARTS = .*?\)$", (ROOT / "tests" / "parts.py").read_text(encoding="utf-8"), re.M | re.S)[0]
         app = "\n".join(f.read_text(encoding="utf-8") for f in (ROOT / "app").glob("*.py")).lower()
         for name in ("StartOverride", "ClipSVC", "LastBootShutdown", "DirtyShutdown", "IntegrityServices", "Wosc", "VFUProvider", "Gather", "mssmbios", "LsaPid", "VolatileNotifications",
-                     "DeviceGuard", "Winresume", "ProductPolicy", "POSTTime", "rdyboost", "EventThrottleState", "BitBucket"):
+                     "DeviceGuard", "Winresume", "ProductPolicy", "POSTTime", "rdyboost", "EventThrottleState", "BitBucket", "BGFX", "7746D80F"):
             self.assertIn(name, excuse)
             self.assertNotIn(name.lower(), app)
         self.assertIn("LogonUI", excuse)      # it is also a program, one that is never closed, and app/ does name it: only its place in the registry is looked for

@@ -323,7 +323,7 @@ class Rest(Case):
             self.calls.append(cmd)
             return (1, "does not exist") if cmd[1].startswith("read") else (0, "")
         self.swap(tweaks, run=run)
-        self.swap(core, run=run)
+        self.swap(core, run=run, settled=lambda _near: None)
         tweaks.effects_mac()
         self.calls.clear()
         self.assertEqual(core.journal().undo("boost", "effects")[1], [])
