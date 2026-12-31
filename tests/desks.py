@@ -231,7 +231,7 @@ def menu(at):
         sh(["xdotool", "key", "Return"], 10)
     right("a click opens Kernice", until(windows, 10))
     at = time.time()
-    size = until(seen, 60)
+    size = until(seen, 180)      # it is 14 to 18 s, but there are days when the browser alone needs more than a minute in the cloud
     print(f"  after {time.time() - at:.0f} s: {size or 'nothing'} · {(out('pgrep', '-af', 'user-data-dir|window.py').splitlines() or ['no browser'])[0][:200]}", flush=True)
     if not right("and its window is seen", size):
         for exe in ("google-chrome-stable", "chromium"):
