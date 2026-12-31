@@ -227,6 +227,39 @@ class Registry(unittest.TestCase):
                 self.assertEqual(core.journal().undo(ids=[r["id"]])[1], [])
             self.assertEqual((self.win.subkeys(self.TOP), self.win.values(self.TOP)), ([], {"hers": 1}))
 
+    def test_the_folder_of_the_taskbar_is_not_made(self):
+        """Windows 11 does not let it be taken out again: it would be left behind, empty."""
+        import tweaks
+        with mock.patch.object(tweaks, "ADVANCED", self.TOP + r"\bar"):
+            tweaks.of_taskbar("t", "one")
+            self.assertEqual((self.win.there(self.TOP + r"\bar"), core.journal().all()), (False, []))
+            self.win.put(self.TOP + r"\bar", "hers", 1, 4)
+            tweaks.of_taskbar("t", "one")
+            self.assertEqual(self.win.values(self.TOP + r"\bar"), {"hers": 1, "one": 0})
+            core.journal().undo()
+            self.assertEqual(self.win.values(self.TOP + r"\bar"), {"hers": 1})
+
+    def test_a_restore_point_only_where_windows_keeps_them(self):
+        """Measured in Windows 10: where nobody has set the protection up it fails, and leaves it written as off."""
+        often, seen = "SystemRestorePointCreationFrequency", []
+
+        def ps(*_):
+            seen.append((self.win.values(self.TOP).get(often), [r["group"] for r in core.journal().all()]))
+            return 0, "made"
+        with mock.patch.object(self.win, "RESTORE", self.TOP), mock.patch.object(self.win, "ps", ps):
+            self.assertEqual((self.win.restore_point(), self.win.there(self.TOP)), (False, False))
+            self.win.put(self.TOP, "RPSessionInterval", 0, 4)
+            self.assertEqual((self.win.restore_point(), self.win.values(self.TOP), seen), (False, {"RPSessionInterval": 0}, []))
+            self.win.put(self.TOP, "RPSessionInterval", 1, 4)
+            for before in ({}, {often: 5}):
+                for n, v in before.items():
+                    self.win.put(self.TOP, n, v, 4)
+                self.assertTrue(self.win.restore_point())
+                self.assertEqual((seen.pop(), self.win.values(self.TOP), core.journal().all()), ((0, ["point"]), {"RPSessionInterval": 1, **before}, []))
+            self.win.set_reg("point", self.TOP, often, 0, group="point")        # the light went out meanwhile, and now it is asked for again
+            self.assertTrue(self.win.restore_point())
+            self.assertEqual((self.win.values(self.TOP)[often], core.journal().all()), (5, []))
+
     def test_what_somebody_else_wrote_there_stays(self):
         self.win.set_reg("one", self.TOP + r"\a\b", "one", 1)
         self.win.put(self.TOP + r"\a", "theirs", 1, 4)
@@ -402,6 +435,10 @@ class Excused(unittest.TestCase):
             self.assertNotIn(name.lower(), app)
         self.assertIn("LogonUI", excuse)      # it is also a program, one that is never closed, and app/ does name it: only its place in the registry is looked for
         self.assertNotIn(r"authentication\logonui", app)
+        self.assertEqual(len(re.findall(r"set_reg\(\w+, advanced|set_reg\([^)]*explorer\\advanced", app)), 1)      # only through `of_taskbar`, that looks first
+        for line in app.splitlines():
+            if "rpsessioninterval" in line:       # it is read, never written
+                self.assertIn('get(restore, "rpsessioninterval")', line)
 
 
 class Asking(unittest.TestCase):

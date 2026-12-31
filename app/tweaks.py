@@ -416,14 +416,21 @@ def pagefile():
         win.set_reg("pagefile", key, "PagingFiles", [r"?:\pagefile.sys"], win.winreg.REG_MULTI_SZ)
 
 
+def of_taskbar(key, name):
+    """Off, in the folder of the taskbar. Windows 11 guards it (UCPD): it can be made and written in, but not taken out again. An account without it has
+    never had a taskbar: there is nothing to set there, and an empty folder would stay for good."""
+    if win.there(ADVANCED):
+        win.set_reg(key, ADVANCED, name, 0)
+
+
 @tweak("ads", "windows", "user")
 def ads():
     for n in ("SilentInstalledAppsEnabled", "SystemPaneSuggestionsEnabled", "SoftLandingEnabled", "PreInstalledAppsEnabled", "OemPreInstalledAppsEnabled", "ContentDeliveryAllowed",
               "SubscribedContent-338388Enabled", "SubscribedContent-338389Enabled", "SubscribedContent-353698Enabled", "SubscribedContent-338393Enabled"):
         if win.get(CDM, n) not in (None, 0):
             win.set_reg("ads", CDM, n, 0)
-    win.set_reg("ads", ADVANCED, "Start_IrisRecommendations", 0)
-    win.set_reg("ads", ADVANCED, "ShowSyncProviderNotifications", 0)
+    of_taskbar("ads", "Start_IrisRecommendations")
+    of_taskbar("ads", "ShowSyncProviderNotifications")
 
 
 @tweak("dvr", "windows", "user")
@@ -471,7 +478,7 @@ def background():
 
 @tweak("effects", "windows", "user", 2)
 def effects_windows():
-    win.set_reg("effects", ADVANCED, "TaskbarAnimations", 0)
+    of_taskbar("effects", "TaskbarAnimations")
     win.set_reg("effects", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 0)
     win.set_reg("effects", r"HKCU\Control Panel\Desktop\WindowMetrics", "MinAnimate", "0", win.SZ)
 

@@ -277,6 +277,10 @@ def _new(path):
     return None
 
 
+def there(path):
+    return _new(path) is None
+
+
 def _unmake(path, made):
     """Takes out the folders that were made to write there, from the last one up to `made`, as long as they are empty."""
     while made and (path + "\\").startswith(made + "\\"):
@@ -401,17 +405,22 @@ def owner(path):
         k32.LocalFree(ctypes.c_void_p(box.value))
 
 
+RESTORE = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore"
+
+
+def protected():
+    """Whether Windows keeps restore points."""
+    return bool(get(RESTORE, "RPSessionInterval"))
+
+
 def restore_point():
-    """A restore point of Windows, if its protection is on. Windows makes one a day at most, unless this is said."""
-    key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore"
-    if get(key, "RPSessionInterval") == 0:      # it is off, and asking for a point would turn it on
+    """A restore point of Windows, if its protection is on: where it is off, or nobody has set it up yet, asking for one either fails or turns it on, and it is
+    left written. Windows makes one a day at most, unless this is said, and it is written down as any other change: the light may go out meanwhile."""
+    if not protected():
         return False
-    old, made = get(key, "SystemRestorePointCreationFrequency"), _new(key)
-    with contextlib.suppress(OSError):
-        put(key, "SystemRestorePointCreationFrequency", 0, DWORD)
     try:
+        with contextlib.suppress(OSError):
+            set_reg("point", RESTORE, "SystemRestorePointCreationFrequency", 0, group="point")
         return ps("Checkpoint-Computer -Description 'Kernice' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop; 'made'", 180)[1].strip().endswith("made")
     finally:
-        with contextlib.suppress(OSError):
-            drop(key, "SystemRestorePointCreationFrequency") if old is None else put(key, "SystemRestorePointCreationFrequency", old, DWORD)
-            _unmake(key, made)
+        journal().undo("point")

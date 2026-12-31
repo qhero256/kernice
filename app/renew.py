@@ -46,7 +46,7 @@ def _locked():
 
 def _points():
     """Whether there are restore points: the service that keeps them says how much they take without asking for the administrator."""
-    return bool(win.values(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore").get("RPSessionInterval")) if WIN else False
+    return WIN and win.protected()
 
 
 def _back_days():

@@ -55,7 +55,7 @@ SPENT = [p for how in ("fast", "nap") for p in ({"step": f"{how}-spent"}, {"step
 HOURS = [p for p in GEAR if p["step"].startswith("hour_") and p["step"] != "hour_zone"]
 QUICK = [{"step": "fast-quick"}, {"step": "quick", "near": 10}]      # turned off and on again at once
 FEW = [HOURS[0], *FAST, *QUICK, HOURS[1], HOURS[2], *SPENT, {"step": "end", "after": H}]      # what is being looked at
-CUTS = [*GEAR[:2], *[p for how in ("back-3", "back-2", "back-3", "boost-22", "back-5", "back-3", "back-14") for p in ({"step": how, "cut": True}, {"step": "boost_after"})],
+CUTS = [*GEAR[:2], {"step": "dark", "cut": True}, {"step": "dark_after"}, {"step": "whole"}, *[p for how in ("back-3", "back-2", "back-3", "boost-22", "back-5", "back-3", "back-14") for p in ({"step": how, "cut": True}, {"step": "boost_after"})],
         {"step": "waits", "cut": True}, {"step": "waits_after"}]
 PLANS = {"gear": GEAR, "trust": TRUST, "few": FEW, "cuts": CUTS}
 ZONE = -5 * H       # that of the PC: Windows keeps the hour of the place in the board
@@ -323,9 +323,9 @@ def written(k):
     hive, _, sub = k.split("|")[1].partition("\\")
     try:
         with winreg.OpenKey({"HKLM": winreg.HKEY_LOCAL_MACHINE, "HKCU": winreg.HKEY_CURRENT_USER}[hive], sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as f:
-            return time.strftime("%H:%M:%S", time.localtime(winreg.QueryInfoKey(f)[2] / 1e7 - 11644473600))
+            return winreg.QueryInfoKey(f)[2] / 1e7 - 11644473600
     except (OSError, KeyError):
-        return "-"
+        return None
 
 
 def compared(name):
@@ -335,7 +335,7 @@ def compared(name):
     odd = sorted(k for k in real.differ(was, now) if k not in alone and not real.noise(k) and not STARTS.search(k) and not real.own(k, now))
     bad = [k for k in odd if real.OURS.search(k) or k.partition("|")[2].lower() in its]
     for k in bad[:40] + [k for k in odd if k not in bad][:40]:
-        say("    KERNICE" if k in bad else "    windows", k[:170], str(was.get(k))[:60], "|", str(now.get(k))[:60], "| written at", written(k))
+        say("    KERNICE" if k in bad else "    windows", k[:170], str(was.get(k))[:60], "|", str(now.get(k))[:60], "| written at", time.strftime("%H:%M:%S", time.localtime(written(k) or 0)))
     right(f"{name}: everything is as it was ({len(now)} things, {len(its)} where it writes, {len(bad)} are not, {len(odd) - len(bad)} moved by Windows)", not bad)
 
 
@@ -603,6 +603,30 @@ def back(times):
     return dies("restore", {}, int(times))
 
 
+def dark():
+    """The light goes out, and Kernice has done nothing: what is not as it was afterwards is not of Kernice."""
+    keep("was", picture())
+    touched(True)
+    return cut()
+
+
+def dark_after():
+    compared("after the light went out, without Kernice")
+
+
+def whole():
+    """All that Kernice does at its most, and all back, with nobody cutting anything: what is left then is not of the cut."""
+    do("optimize", plan(False))
+    touched(True)
+    made = sorted({r["data"]["made"] for r in journal() if r["data"].get("made")})
+    say("folders that it made:", made)
+    do("restore")
+    right("no change is left written", not journal())
+    compared("without a cut")
+    for m in made:
+        left(m)
+
+
 def left(made):
     """A folder of the registry that had to go and is still there: what is in it, and what Windows says when it is taken out."""
     import winreg
@@ -611,7 +635,7 @@ def left(made):
     try:
         with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as k:
             many, values, _ = winreg.QueryInfoKey(k)
-            say("still there:", made, [winreg.EnumKey(k, i) for i in range(many)], [winreg.EnumValue(k, i) for i in range(values)], written(f"key|{made}"))
+            say("still there:", made, [winreg.EnumKey(k, i) for i in range(many)], [winreg.EnumValue(k, i) for i in range(values)])
         winreg.DeleteKeyEx(hive, sub, winreg.KEY_WOW64_64KEY)
         say("and now it went")
     except FileNotFoundError:

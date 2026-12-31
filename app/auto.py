@@ -671,7 +671,7 @@ def history():
     out = {}
     for side, path in (("root", STATE), ("user", USER)):
         for r in Journal(path / "undo.json").all():
-            if r["kind"] == "none" or r["group"] in ("game", "save"):
+            if r["kind"] == "none" or r["group"] in ("game", "save", "point"):
                 continue
             x = out.setdefault((r["group"], r["key"] if r["group"] != "remove" else r["id"]), {"group": r["group"], "key": r["key"], "ids": [], "t": 0, "n": 0, "size": 0, "side": side})
             x["ids"].append(r["id"])
