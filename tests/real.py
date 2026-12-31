@@ -279,6 +279,11 @@ def inside():
     return at, at + r"\python\python.exe" if WIN else at + "/python/bin/python3" if MAC else "/usr/bin/python3"
 
 
+def version(at=None):
+    """The one that is installed, or that of this code."""
+    return re.search(r'"(\d+\.\d+\.\d+)"', Path(at or inside()[0], "app", "core.py").read_text("utf-8"))[1]
+
+
 def spent(pid):
     """(MB that are only of it, seconds of processor since it started)."""
     if WIN:
@@ -467,12 +472,13 @@ def report(title, keys, *pics):
 
 def main(folder):
     package = newest(folder)
+    last = newest(os.environ["KERNICE_LAST"]) if os.environ.get("KERNICE_LAST") else None       # a folder with the version that people have now
     picture()                    # the first look of all wakes some services up
     zero = picture()
     time.sleep(5)
     before = picture()
     alone = differ(zero, before)
-    install(package)
+    install(last or package)
     if not WIN and shutil.which("kernice") is None:
         sys.exit("the word «kernice» does not work")
     kernice("version", data=False)
@@ -491,6 +497,18 @@ def main(folder):
         BAD.append("it changed nothing")
     again = kernice("history")
     print("HISTORY", len(again or []))
+    if last:                     # that one improved the PC, and now the new one comes on top
+        was = version()
+        install(package)
+        time.sleep(8)
+        now, then = version(), picture()
+        print("FROM", was, "TO", now)
+        if now != version(HERE.parent.parent):
+            BAD.append(f"it is not the new version: {now}")
+        if {i for x in again or [] for i in x["ids"]} - {i for x in kernice("history") or [] for i in x["ids"]}:
+            BAD.append("the new version does not know what the last one had changed")
+        if report("what the new version put back on its own", {k for k in changed if then.get(k) == ready.get(k) and not own(k, then)}, ready, after, then):
+            BAD.append("the improvements did not stay with the new version")
     # Kernice goes and what it improved stays; it comes back, and still knows how to undo it all.
     kernice("uninstall", "--keep", data=False)
     gone()
